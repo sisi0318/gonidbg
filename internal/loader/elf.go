@@ -6,9 +6,12 @@
 package loader
 
 import (
+	"bytes"
 	"debug/elf"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"sort"
 )
 
 // Segment is one PT_LOAD region copied into guest memory at Vaddr+base.
@@ -43,6 +46,15 @@ type Sym struct {
 	Type     elf.SymType
 }
 
+// AddrSym is a pre-sorted address-to-symbol entry used for O(log N)
+// deterministic reverse lookup (including local .symtab symbols when present).
+type AddrSym struct {
+	Offset uint64
+	Size   uint64
+	Name   string
+	bind   elf.SymBind
+}
+
 // Image is the parsed, ready-to-map representation of one .so.
 type Image struct {
 	Path          string
@@ -50,14 +62,17 @@ type Image struct {
 	Segments      []Segment
 	Relocs        []Reloc
 	Syms          []Sym // indexed identically to ELF .dynsym
+	AddrSyms      []AddrSym
 	Imports       []string
 	Exports       map[string]uint64 // name -> image-relative addr
 	InitArray     []uint64          // RAW .init_array contents (often all 0 on AArch64 — RELA addends hold the real pointers; read post-relocation from memory instead)
 	InitArrayAddr uint64            // image-relative vaddr of .init_array
 	InitArrayLen  int               // number of entries
 	Init          uint64            // DT_INIT (0 if none)
+	Soname        string            // DT_SONAME (if present)
 	Needed        []string
 	LoadSpan      uint64 // total virtual span to reserve
+	raw           []byte // cached file image to avoid re-reading on Apply
 }
 
 // exportable reports whether a defined dynamic symbol belongs in Exports, i.e.
@@ -77,10 +92,19 @@ func exportable(bind elf.SymBind, typ elf.SymType, absolute bool) bool {
 	return bind == elf.STB_GLOBAL || bind == elf.STB_WEAK
 }
 
-// Parse reads the ELF and builds the Image. base is not applied here; all
-// addresses are image-relative (load bias added at map time).
+// Parse reads the ELF from disk and builds the Image. base is not applied here;
+// all addresses are image-relative (load bias added at map time).
 func Parse(path string) (*Image, error) {
-	f, err := elf.Open(path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseBytes(path, raw)
+}
+
+// ParseBytes parses an ELF shared object from an in-memory byte slice.
+func ParseBytes(path string, raw []byte) (*Image, error) {
+	f, err := elf.NewFile(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -90,8 +114,12 @@ func Parse(path string) (*Image, error) {
 		Path:    path,
 		Machine: f.Machine,
 		Exports: map[string]uint64{},
+		raw:     raw,
 	}
 	img.Needed, _ = f.DynString(elf.DT_NEEDED)
+	if sn, _ := f.DynString(elf.DT_SONAME); len(sn) > 0 {
+		img.Soname = sn[0]
+	}
 
 	var maxEnd uint64
 	for _, p := range f.Progs {
@@ -129,9 +157,31 @@ func Parse(path string) (*Image, error) {
 				img.Imports = append(img.Imports, s.Name)
 			case exportable(bind, typ, abs):
 				img.Exports[s.Name] = s.Value
+				img.AddrSyms = append(img.AddrSyms, AddrSym{Offset: s.Value, Size: s.Size, Name: s.Name, bind: bind})
 			}
 		}
 	}
+	// Also harvest local function/object symbols from .symtab when unstripped,
+	// strictly for reverse diagnostics (Exports stays strictly .dynsym).
+	if symtab, err := f.Symbols(); err == nil {
+		for _, s := range symtab {
+			if s.Name == "" || s.Section == elf.SHN_UNDEF || s.Section == elf.SHN_ABS {
+				continue
+			}
+			typ := elf.ST_TYPE(s.Info)
+			if typ != elf.STT_FUNC && typ != elf.STT_OBJECT && typ != elf.STT_NOTYPE {
+				continue
+			}
+			// Filter AArch64 mapping symbols ($x, $d, $x.1, ...).
+			if s.Name[0] == '$' {
+				continue
+			}
+			img.AddrSyms = append(img.AddrSyms, AddrSym{
+				Offset: s.Value, Size: s.Size, Name: s.Name, bind: elf.ST_BIND(s.Info),
+			})
+		}
+	}
+	img.AddrSyms = dedupeAddrSyms(img.AddrSyms)
 
 	// Relocations: parse each section manually (we need r_sym + type). Beyond
 	// plain SHT_RELA this must cover the compressed encodings the NDK emits by
@@ -177,6 +227,12 @@ func Parse(path string) (*Image, error) {
 			img.Relocs = append(img.Relocs, decodeREL(data, implicit)...)
 		}
 	}
+	// Fallback for section-header-stripped ELFs: read relocation tables from PT_DYNAMIC.
+	if len(img.Relocs) == 0 {
+		if err := parseDynamicRelocs(f, img, implicit); err != nil {
+			return nil, err
+		}
+	}
 
 	// init_array
 	if v, err := f.DynValue(elf.DT_INIT); err == nil && len(v) > 0 {
@@ -195,7 +251,165 @@ func Parse(path string) (*Image, error) {
 			}
 		}
 	}
+	// Fallback for section-header-stripped ELFs: DT_INIT_ARRAY + DT_INIT_ARRAYSZ.
+	if img.InitArrayLen == 0 {
+		if va, err := f.DynValue(elf.DT_INIT_ARRAY); err == nil && len(va) > 0 && va[0] != 0 {
+			if sz, err := f.DynValue(elf.DT_INIT_ARRAYSZ); err == nil && len(sz) > 0 && sz[0] >= 8 {
+				img.InitArrayAddr = va[0]
+				img.InitArrayLen = int(sz[0] / 8)
+				if data := readVaddr(f, va[0], sz[0]); len(data) >= 8 {
+					for off := 0; off+8 <= len(data); off += 8 {
+						img.InitArray = append(img.InitArray, binary.LittleEndian.Uint64(data[off:]))
+					}
+				}
+			}
+		}
+	}
 	return img, nil
+}
+
+func bindRank(b elf.SymBind) int {
+	switch b {
+	case elf.STB_GLOBAL:
+		return 0
+	case elf.STB_WEAK:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func dedupeAddrSyms(in []AddrSym) []AddrSym {
+	if len(in) == 0 {
+		return nil
+	}
+	sort.Slice(in, func(i, j int) bool {
+		if in[i].Offset != in[j].Offset {
+			return in[i].Offset < in[j].Offset
+		}
+		ri, rj := bindRank(in[i].bind), bindRank(in[j].bind)
+		if ri != rj {
+			return ri < rj
+		}
+		return in[i].Name < in[j].Name
+	})
+	out := in[:0]
+	for _, s := range in {
+		if len(out) > 0 && out[len(out)-1].Offset == s.Offset {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// ResolveAddr finds the nearest symbol at or before image-relative offset rel
+// in O(log N) time.
+func (img *Image) ResolveAddr(rel uint64) (name string, symOff uint64, ok bool) {
+	if len(img.AddrSyms) == 0 {
+		// Fallback for manually-constructed Images in unit tests.
+		for n, off := range img.Exports {
+			if off <= rel && (!ok || off > symOff || (off == symOff && n < name)) {
+				name, symOff, ok = n, off, true
+			}
+		}
+		return
+	}
+	idx := sort.Search(len(img.AddrSyms), func(i int) bool {
+		return img.AddrSyms[i].Offset > rel
+	})
+	if idx == 0 {
+		return "", 0, false
+	}
+	s := img.AddrSyms[idx-1]
+	return s.Name, s.Offset, true
+}
+
+func readVaddr(f *elf.File, vaddr, size uint64) []byte {
+	if size == 0 || size > 64<<20 {
+		return nil
+	}
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_LOAD || vaddr < p.Vaddr || vaddr+size > p.Vaddr+p.Filesz {
+			continue
+		}
+		buf := make([]byte, size)
+		if _, err := p.ReadAt(buf, int64(vaddr-p.Vaddr)); err != nil {
+			return nil
+		}
+		return buf
+	}
+	return nil
+}
+
+const (
+	dtAndroidRel    elf.DynTag = 0x6000000f
+	dtAndroidRelSz  elf.DynTag = 0x60000010
+	dtAndroidRela   elf.DynTag = 0x60000011
+	dtAndroidRelaSz elf.DynTag = 0x60000012
+	dtAndroidRelr   elf.DynTag = 0x6fffe000
+	dtAndroidRelrSz elf.DynTag = 0x6fffe001
+	dtRelr          elf.DynTag = 36
+	dtRelrSz        elf.DynTag = 35
+)
+
+func parseDynamicRelocs(f *elf.File, img *Image, implicit func(uint64) int64) error {
+	dynRange := func(addrTag, szTag elf.DynTag) []byte {
+		a, err1 := f.DynValue(addrTag)
+		s, err2 := f.DynValue(szTag)
+		if err1 != nil || err2 != nil || len(a) == 0 || len(s) == 0 || a[0] == 0 || s[0] == 0 {
+			return nil
+		}
+		return readVaddr(f, a[0], s[0])
+	}
+	appendRela := func(data []byte) {
+		for off := 0; off+24 <= len(data); off += 24 {
+			rOff := binary.LittleEndian.Uint64(data[off:])
+			rInfo := binary.LittleEndian.Uint64(data[off+8:])
+			rAdd := int64(binary.LittleEndian.Uint64(data[off+16:]))
+			img.Relocs = append(img.Relocs, Reloc{
+				Offset: rOff,
+				Type:   elf.R_AARCH64(rInfo & 0xffffffff),
+				Sym:    uint32(rInfo >> 32),
+				Addend: rAdd,
+			})
+		}
+	}
+	if d := dynRange(elf.DT_RELA, elf.DT_RELASZ); len(d) > 0 {
+		appendRela(d)
+	}
+	if d := dynRange(elf.DT_REL, elf.DT_RELSZ); len(d) > 0 {
+		img.Relocs = append(img.Relocs, decodeREL(d, implicit)...)
+	}
+	if d := dynRange(dtAndroidRela, dtAndroidRelaSz); len(d) > 0 {
+		rs, err := decodeAPS2(d, nil)
+		if err != nil {
+			return err
+		}
+		img.Relocs = append(img.Relocs, rs...)
+	}
+	if d := dynRange(dtAndroidRel, dtAndroidRelSz); len(d) > 0 {
+		rs, err := decodeAPS2(d, implicit)
+		if err != nil {
+			return err
+		}
+		img.Relocs = append(img.Relocs, rs...)
+	}
+	if d := dynRange(dtRelr, dtRelrSz); len(d) > 0 {
+		img.Relocs = append(img.Relocs, decodeRELR(d, implicit)...)
+	}
+	if d := dynRange(dtAndroidRelr, dtAndroidRelrSz); len(d) > 0 {
+		img.Relocs = append(img.Relocs, decodeRELR(d, implicit)...)
+	}
+	if d := dynRange(elf.DT_JMPREL, elf.DT_PLTRELSZ); len(d) > 0 {
+		pltRel, _ := f.DynValue(elf.DT_PLTREL)
+		if len(pltRel) > 0 && elf.DynTag(pltRel[0]) == elf.DT_REL {
+			img.Relocs = append(img.Relocs, decodeREL(d, implicit)...)
+		} else {
+			appendRela(d)
+		}
+	}
+	return nil
 }
 
 // RelocHistogram counts relocations by type — the linker only needs to

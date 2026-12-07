@@ -1,10 +1,12 @@
-// loadplan: print the linker load plan for an ELF — segments, relocation
-// histogram (linker complexity), import/export counts, init functions.
+// loadplan: print gonidbg's linker load plan for an AArch64 ELF — segments,
+// relocation histogram (including packed Android RELA and RELR), SONAME,
+// DT_NEEDED, symbol counts, and initializer entries.
 //
-// Usage: loadplan <path/to/lib.so>
+// Usage: loadplan [-exports] [-imports] <path/to/lib.so>
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"sort"
@@ -13,24 +15,31 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Println("usage: loadplan <path/to/lib.so>")
+	showExports := flag.Bool("exports", false, "list all exported symbol offsets")
+	showImports := flag.Bool("imports", false, "list all imported symbol names")
+	flag.Usage = func() {
+		fmt.Println("usage: loadplan [-exports] [-imports] <path/to/lib.so>")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if flag.NArg() < 1 {
+		flag.Usage()
 		os.Exit(2)
 	}
-	path := os.Args[1]
+	path := flag.Arg(0)
 	img, err := loader.Parse(path)
 	if err != nil {
 		fmt.Println("parse:", err)
 		os.Exit(1)
 	}
 
-	fmt.Printf("== %s ==\nmachine=%s load span=0x%x (%d KiB)\n",
-		img.Path, img.Machine, img.LoadSpan, img.LoadSpan/1024)
+	fmt.Printf("== %s ==\nmachine=%s  soname=%q  load span=0x%x (%d KiB)\n",
+		img.Path, img.Machine, img.Soname, img.LoadSpan, img.LoadSpan/1024)
 
 	fmt.Printf("\n== PT_LOAD segments (%d) ==\n", len(img.Segments))
 	for _, s := range img.Segments {
-		fmt.Printf("  vaddr=0x%-8x filesz=0x%-7x memsz=0x%-7x flags=%s\n",
-			s.Vaddr, s.FileSz, s.MemSz, s.Flags)
+		fmt.Printf("  vaddr=0x%-8x filesz=0x%-7x memsz=0x%-7x off=0x%-7x flags=%s\n",
+			s.Vaddr, s.FileSz, s.MemSz, s.Off, s.Flags)
 	}
 
 	fmt.Printf("\n== relocations: %d total ==\n", len(img.Relocs))
@@ -52,12 +61,31 @@ func main() {
 	fmt.Printf("\n== linkage ==\n")
 	fmt.Printf("  DT_NEEDED:   %v\n", img.Needed)
 	fmt.Printf("  imports:     %d undefined symbols\n", len(img.Imports))
-	fmt.Printf("  exports:     %d named symbols\n", len(img.Exports))
-	fmt.Printf("  init_array:  %d functions\n", len(img.InitArray))
+	fmt.Printf("  exports:     %d dynamic exports (%d searchable addr symbols)\n", len(img.Exports), len(img.AddrSyms))
+	fmt.Printf("  init_array:  %d functions (vaddr=0x%x)\n", img.InitArrayLen, img.InitArrayAddr)
 	if img.Init != 0 {
 		fmt.Printf("  DT_INIT:     0x%x\n", img.Init)
 	}
+
+	if *showImports && len(img.Imports) > 0 {
+		imps := append([]string(nil), img.Imports...)
+		sort.Strings(imps)
+		fmt.Printf("\n== imports (%d) ==\n", len(imps))
+		for _, s := range imps {
+			fmt.Println("  ", s)
+		}
+	}
+	if *showExports && len(img.Exports) > 0 {
+		names := make([]string, 0, len(img.Exports))
+		for n := range img.Exports {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Printf("\n== exports (%d) ==\n", len(names))
+		for _, n := range names {
+			fmt.Printf("  0x%-8x %s\n", img.Exports[n], n)
+		}
+	}
 }
 
-// alias so we can print the elf.R_AARCH64 Stringer without importing twice.
 type elf_R = interface{ String() string }

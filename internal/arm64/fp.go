@@ -1494,7 +1494,17 @@ func decodeSIMDIndexed(in *inst, raw uint32, scalar bool) {
 		in.fn = opSimdFPIndexed
 		return
 	}
-	// integer MUL / MLA / MLS by element
+	// integer MUL / MLA / MLS and widening *MLAL / *MLSL / *MULL by element
+	if !scalar && (size == 1 || size == 2) {
+		switch opcode {
+		case 0b0010, 0b0110, 0b1010:
+			in.sz = uint8(size)
+			in.sh = uint8((raw >> 30) & 1)
+			in.imm = uint64(u<<4 | opcode)
+			in.fn = opSimdIntWidenIndexed
+			return
+		}
+	}
 	switch u<<4 | opcode {
 	case 0b01000: // MUL
 		in.imm = sMUL
@@ -1539,6 +1549,40 @@ func opSimdIntIndexed(c *CPU, i *inst) {
 	for l := 0; l < int(i.amt); l++ {
 		a := getLane(n, esize, l)
 		setLane(&out, esize, l, simdALU(uint32(i.imm), a, b, getLane(d, esize, l), esize))
+	}
+	c.V[i.rd] = out
+	c.PC += 4
+}
+
+func opSimdIntWidenIndexed(c *CPU, i *inst) {
+	esize := 1 << i.sz
+	lanes := 8 / esize
+	base := 0
+	if i.sh == 1 {
+		base = lanes
+	}
+	u := i.imm>>4 != 0
+	bRaw := getLane(c.V[i.rm], esize, int(i.ra))
+	n, d := c.V[i.rn], c.V[i.rd]
+	var out Vec
+	for l := 0; l < lanes; l++ {
+		aRaw := getLane(n, esize, base+l)
+		var prod uint64
+		if u {
+			prod = aRaw * bRaw
+		} else {
+			prod = uint64(sxLane(aRaw, esize) * sxLane(bRaw, esize))
+		}
+		var r uint64
+		switch i.imm & 0xf {
+		case 0b0010: // SMLAL / UMLAL
+			r = getLane(d, esize*2, l) + prod
+		case 0b0110: // SMLSL / UMLSL
+			r = getLane(d, esize*2, l) - prod
+		default: // SMULL / UMULL
+			r = prod
+		}
+		setLane(&out, esize*2, l, r)
 	}
 	c.V[i.rd] = out
 	c.PC += 4

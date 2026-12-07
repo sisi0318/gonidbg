@@ -524,3 +524,181 @@ func TestRangedMemoryHookFiresExactly(t *testing.T) {
 		t.Errorf("hook fired %d times after removal, want 3", len(hits))
 	}
 }
+
+// --- crypto, NEON single-structure, disassembler, and dirty-page snapshot ---
+
+func TestDisasmCoverage(t *testing.T) {
+	cases := []struct {
+		raw  uint32
+		pc   uint64
+		want string
+	}{
+		{0x91000400, 0x1000, "add x0, x0, #0x1"},
+		{0xd65f03c0, 0x1004, "ret"},
+		{0xd4000001, 0x1008, "svc #0x0"},
+		{0x4e284820, 0x100c, "aese v0.16b, v1.16b"},
+		{0x4e285820, 0x1010, "aesd v0.16b, v1.16b"},
+		{0x4e286820, 0x1014, "aesmc v0.16b, v1.16b"},
+		{0x4e287820, 0x1018, "aesimc v0.16b, v1.16b"},
+		{0x0ee1e000, 0x101c, "pmull v0.1q, v0.1d, v1.1d"},
+		{0x5e024020, 0x1020, "sha256h q0, q1, v2.4s"},
+		{0x4d40c820, 0x1024, "ld1r {v0.4s}, [x1]"},
+	}
+	for _, tc := range cases {
+		if got := Disasm(tc.raw, tc.pc); got != tc.want {
+			t.Errorf("Disasm(%#08x, %#x) = %q, want %q", tc.raw, tc.pc, got, tc.want)
+		}
+	}
+}
+
+func TestCryptoAESRoundTripAndPMULLAndSHA256(t *testing.T) {
+	// AES single round + inverse round identity:
+	//   v0 = state, v1 = roundKey0, v2 = roundKey1
+	//   aese v0.16b, v1.16b      (AddRoundKey(v1) -> SubBytes -> ShiftRows)
+	//   aesmc v0.16b, v0.16b     (MixColumns)
+	//   eor v0.16b, v0.16b, v2.16b
+	//   --- inverse ---
+	//   aesimc v3.16b, v2.16b
+	//   aesimc v0.16b, v0.16b    (InvMixColumns(state ^ v2) == MixColumns^-1(state) ^ InvMixColumns(v2))
+	//   aesd v0.16b, v3.16b      (AddRoundKey(InvMixColumns(v2)) -> InvShiftRows -> InvSubBytes)
+	//   eor v0.16b, v0.16b, v1.16b -> must recover original state!
+	c := newTest(t,
+		0x4e284820, // aese v0.16b, v1.16b
+		0x4e286800, // aesmc v0.16b, v0.16b
+		0x6e221c00, // eor v0.16b, v0.16b, v2.16b
+		0x4e287843, // aesimc v3.16b, v2.16b
+		0x4e287800, // aesimc v0.16b, v0.16b
+		0x4e285860, // aesd v0.16b, v3.16b
+		0x6e211c00, // eor v0.16b, v0.16b, v1.16b
+	)
+	orig := Vec{0x0123456789abcdef, 0xfedcba9876543210}
+	c.V[0] = orig
+	c.V[1] = Vec{0x0f0e0d0c0b0a0908, 0x0706050403020100}
+	c.V[2] = Vec{0xa5a5a5a55a5a5a5a, 0x13579bdf2468ace0}
+	run(t, c, 3)
+	if c.V[0] == orig {
+		t.Fatal("AESE+AESMC left state unchanged")
+	}
+	run(t, c, 4)
+	if c.V[0] != orig {
+		t.Fatalf("AES round-trip mismatch: got %#x_%#x, want %#x_%#x",
+			c.V[0][1], c.V[0][0], orig[1], orig[0])
+	}
+
+	// PMULL v2.1q, v0.1d, v1.1d: carryless multiply (x+1)*(x+1) = x^2 + 1 (3 * 3 = 5 in GF(2)[x])
+	// SHA256SU0 v4.4s, v5.4s
+	c2 := newTest(t,
+		0x0ee1e002, // pmull v2.1q, v0.1d, v1.1d
+		0x5e2828a4, // sha256su0 v4.4s, v5.4s
+	)
+	c2.V[0] = Vec{3, 0}
+	c2.V[1] = Vec{3, 0}
+	c2.V[4] = Vec{0x0000000200000001, 0x0000000400000003}
+	c2.V[5] = Vec{0x0000000600000005, 0x0000000800000007}
+	run(t, c2, 2)
+	if c2.V[2][0] != 5 || c2.V[2][1] != 0 {
+		t.Fatalf("PMULL(3, 3) = %#x_%#x, want 5", c2.V[2][1], c2.V[2][0])
+	}
+	if c2.V[4] == (Vec{0x0000000200000001, 0x0000000400000003}) {
+		t.Fatal("SHA256SU0 did not update v4")
+	}
+}
+
+func TestSIMDSingleStructureLoadStore(t *testing.T) {
+	// ld1r {v0.4s}, [x0]
+	// ld1 {v0.s}[2], [x0, #4] -> ld1 {v0.s}[2], [x1], #4
+	// st1 {v0.s}[2], [x2]
+	c := newTest(t,
+		0x4d40c800, // ld1r {v0.4s}, [x0]
+		0x4ddf8020, // ld1 {v0.s}[2], [x1], #4 (Rm=31 -> immediate post-index)
+		0x4d008040, // st1 {v0.s}[2], [x2]
+	)
+	c.Mem.Write32(tData, 0x11223344)
+	c.Mem.Write32(tData+4, 0xdeadbeef)
+	c.SetX(0, tData)
+	c.SetX(1, tData+4)
+	c.SetX(2, tData+16)
+	run(t, c, 3)
+
+	if c.X(1) != tData+8 {
+		t.Errorf("post-index x1 = %#x, want %#x", c.X(1), tData+8)
+	}
+	// Lanes 0, 1, 3 must remain 0x11223344; lane 2 must be 0xdeadbeef.
+	if c.V[0][0] != 0x1122334411223344 {
+		t.Errorf("v0[63:0] = %#x, want 0x1122334411223344", c.V[0][0])
+	}
+	if c.V[0][1] != 0x11223344deadbeef {
+		t.Errorf("v0[127:64] = %#x, want 0x11223344deadbeef", c.V[0][1])
+	}
+	if got := c.Mem.Read32(tData + 16); got != 0xdeadbeef {
+		t.Errorf("st1 stored %#x, want 0xdeadbeef", got)
+	}
+}
+
+func TestZeroPageElisionAndDirtyPageSnapshot(t *testing.T) {
+	c := New()
+	const arena = 0x50000000
+	if err := c.Mem.Map(arena, 64*PageSize, ProtRead|ProtWrite); err != nil {
+		t.Fatal(err)
+	}
+	// Writing all-zero bytes to unallocated pages must NOT materialize backing pages.
+	if err := c.Mem.HostWrite(arena, make([]byte, 32*PageSize)); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(0); i < 32; i++ {
+		if p := c.Mem.lookup((arena >> PageBits) + i); p == nil || p.data != nil {
+			t.Fatalf("page %d materialized backing storage after all-zero HostWrite", i)
+		}
+	}
+
+	c.Mem.Write64(arena, 0xcafebabe)
+	snap := c.Mem.SnapshotPages()
+
+	// Mutate existing page, dirty a zero page, map an extra page, and reprotect a page.
+	c.Mem.Write64(arena, 0x99999999)
+	c.Mem.Write64(arena+4*PageSize, 0x12345678)
+	_ = c.Mem.Map(0x60000000, PageSize, ProtRead|ProtWrite)
+	_ = c.Mem.Protect(arena+PageSize, PageSize, ProtRead)
+
+	c.Mem.RestorePages(snap)
+
+	if got := c.Mem.Read64(arena); got != 0xcafebabe {
+		t.Errorf("restored word = %#x, want 0xcafebabe", got)
+	}
+	if got := c.Mem.Read64(arena + 4*PageSize); got != 0 {
+		t.Errorf("restored zero page word = %#x, want 0", got)
+	}
+	if c.Mem.Mapped(0x60000000) {
+		t.Error("page mapped after snapshot remained mapped after RestorePages")
+	}
+	// Protection on arena+PageSize must be RW again (so guest Write64 does not fault).
+	c.Mem.Write64(arena+PageSize, 0x42)
+	if got := c.Mem.Read64(arena + PageSize); got != 0x42 {
+		t.Errorf("write after protection restore = %#x, want 0x42", got)
+	}
+}
+
+func TestCRC32AndCRC32C(t *testing.T) {
+	// Standard check value for ASCII "123456789":
+	//   CRC-32/ISO-HDLC = 0xcbf43926 (init 0xffffffff, final XOR 0xffffffff)
+	//   CRC-32C         = 0xe3069283 (init 0xffffffff, final XOR 0xffffffff)
+	// Using crc32x (8 bytes "12345678") + crc32b (1 byte '9'):
+	c := newTest(t,
+		0x9ac14c00, // crc32x w0, w0, x1
+		0x1ac24000, // crc32b w0, w0, w2
+		0x9ac15c63, // crc32cx w3, w3, x1
+		0x1ac25063, // crc32cb w3, w3, w2
+	)
+	c.SetX(0, 0xffffffff)
+	c.SetX(3, 0xffffffff)
+	c.SetX(1, binary.LittleEndian.Uint64([]byte("12345678")))
+	c.SetX(2, uint64('9'))
+	run(t, c, 4)
+
+	if got := uint32(c.X(0)) ^ 0xffffffff; got != 0xcbf43926 {
+		t.Errorf("CRC32(\"123456789\") = %#x, want 0xcbf43926", got)
+	}
+	if got := uint32(c.X(3)) ^ 0xffffffff; got != 0xe3069283 {
+		t.Errorf("CRC32C(\"123456789\") = %#x, want 0xe3069283", got)
+	}
+}

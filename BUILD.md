@@ -1,150 +1,114 @@
-# 构建说明(含 CPU 引擎)
+# 构建与多引擎编译指南（BUILD.md）
 
-本项目分两层:**纯 Go 层**(loader/memory/kernel/dvm/vfs/emulator/arm64,无 cgo)和**外部 CPU 引擎层**(`internal/emu` 里的 cgo shim)。引擎可选,像原版 unidbg 一样在构建期选编译哪些、运行期选用哪个:
+`gonidbg` 采用严格的**纯 Go 核心层 + 可选外部 CPU 引擎层**双层解耦架构：
 
-| 引擎 | 构建标签 | 形态 | 说明 |
-|---|---|---|---|
-| **interp** | 无,始终编入 | 纯 Go(`internal/arm64`) | 自带 AArch64 解释器,零外部依赖;不装任何引擎时的默认 |
-| **Unicorn2** | `-tags unicorn` | 运行时 `dlopen` libunicorn | 解释执行,久经验证;装了之后是默认 |
-| **dynarmic** | `-tags dynarmic` | **静态链接**(C++,经 zig) | JIT,最快;见下方 [dynarmic 引擎](#dynarmic-引擎静态链接) |
+- **纯 Go 核心层**（`emulator`、`dvm`、`internal/arm64`、`internal/loader`、`internal/kernel`、`internal/memory`、`internal/vfs`）：**零外部 Go 模块依赖、零 cgo 依赖**。内置经过 Unicorn 百万级指令差分校准的 `interp` 引擎（支持 ARMv8-A、AdvSIMD/NEON、AES/PMULL/SHA1/SHA256 硬件加密指令、内置反汇编器及 ~0.62 µs 脏页快照回滚）。
+- **外部 cgo 引擎层**（`internal/emu` 下的薄 shim）：通过 Go 构建标签（Build Tags）在编译期按需选配 `unicorn` 和/或 `dynarmic`，运行期通过 `Config.Engine`、CLI `-engine` 或环境变量 `GONIDBG_ENGINE` 自由切换。
 
-都编进去:`-tags "unicorn dynarmic"`,运行期用 `-engine interp|unicorn|dynarmic`(或环境变量 `GONIDBG_ENGINE`)选择;`gonidbg -engine ...` 会打印当前引擎。
+| 引擎名称 | 构建标签 | 链接方式 | 特性与适用场景 | 许可证 |
+|---|---|---|---|---|
+| **`interp`** | 无（始终内置） | **纯 Go 零依赖** | ~3.5 ms 极速冷启动、~0.62 µs 脏页快照恢复、全量 Hook/追踪/调试支持，跨平台随处可编译 | Apache-2.0 |
+| **`unicorn`** | `-tags unicorn` | 运行时动态加载 `libunicorn` | 经典 QEMU TCG 引擎，用于交叉验证与逐指令差分校准（`TestDiffUnicorn`） | GPLv2 |
+| **`dynarmic`** | `-tags dynarmic` | **静态链接**（C++20 JIT） | 极致热路径算力（百万级指令混淆循环比解释器快 ~4.5x），适合重算力常驻签名节点 | 0BSD |
 
-**不带任何引擎标签也是一个可用的模拟器**(走纯 Go 的 `interp`),这是和早期版本最大的区别 —— 以前纯 Go 构建只能编译和跑单测,创建模拟器会返回"无引擎"错误:
+---
 
-```bash
-CGO_ENABLED=0 go build ./...                                   # 不需要 zig / gcc / unicorn
-CGO_ENABLED=0 go run ./cmd/gonidbg examples/native/native.so add 2 3
-CGO_ENABLED=0 go test ./...                                    # 含 interp 的端到端测试
-```
+## 1. 纯 Go 构建与测试（推荐默认方式，无需任何 C/C++ 工具链）
 
-纯 Go 引擎是对着 Unicorn 逐条指令校准的,差分测试在 `internal/emu/diff_test.go`:
+只要安装了 **Go 1.24+**，在 Windows / Linux / macOS 任意架构上均可直接编译运行：
 
 ```bash
-go test -tags unicorn -run TestDiffUnicorn ./internal/emu      # 默认 2 万条
-GONIDBG_DIFF_N=1000000 GONIDBG_DIFF_SEED=7   go test -tags unicorn -timeout 2h -run TestDiffUnicorn ./internal/emu
-```
-
-## 0. 一次性准备 Unicorn(本机已完成,换机器需重做)
-
-```bash
-pip install unicorn          # 得到预编译原生库 + 头文件
-# 拷到一个【纯 ASCII】路径(本项目路径含中文,cgo 标志校验会拒绝中文路径)
-#   site-packages/unicorn/include/  -> C:/ucvendor/include/
-#   site-packages/unicorn/unicorn.dll, unicorn.lib -> C:/ucvendor/
-```
-
-C 编译器:本机用 **`zig cc`**(zig 0.15.2 已在 PATH)。无需单独装 gcc。
-
-## 1. 纯 Go 层(默认,随处可build/test)
-
-```bash
+# 编译全部包与命令行工具
 CGO_ENABLED=0 go build ./...
-CGO_ENABLED=0 go test ./...        # 含 memory 分配器、linker 对真 .so 的重定位测试
-go run ./cmd/elfscan               # .so 导入面分析
-go run ./cmd/loadplan              # 链接复杂度(重定位直方图)
+
+# 静态检查与全量端到端测试（覆盖 ELF 链接、bionic 系统调用、完整 JNI、调试器、并发实例池）
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test ./...
+
+# 运行 CLI 示例与性能基准
+CGO_ENABLED=0 go run ./cmd/gonidbg examples/native/native.so add 2 3
+CGO_ENABLED=0 go run ./cmd/gonidbg -info examples/native/native.so
+CGO_ENABLED=0 go run ./cmd/gonidbg -bench 10000 examples/native/native.so add 2 3
+CGO_ENABLED=0 go test -bench=. -benchmem ./emulator ./internal/arm64
 ```
 
-## 2. 引擎层(`-tags unicorn`,cgo)
+---
 
-统一的环境变量(libunicorn 运行时 `LoadLibrary`/`dlopen` 加载,**不在链接期引入 import 库**,只需头文件):
+## 2. 接入 Unicorn 引擎（`-tags unicorn`）
+
+Unicorn 后端在编译期**仅需头文件**，运行期通过 `LoadLibrary` / `dlopen` 动态加载 `unicorn.dll` / `libunicorn.so.2`（将 GPLv2 严格隔离在动态库边界内）。
+
+### 2.1 准备头文件与动态库
+
+- **Linux (Ubuntu / Debian)**：
+  ```bash
+  sudo apt-get update && sudo apt-get install -y libunicorn-dev
+  CGO_ENABLED=1 go test -tags unicorn ./...
+  ```
+- **Windows（使用 `zig cc` 免装 MSVC / MinGW）**：
+  1. 安装 [Zig](https://ziglang.org/download/)（0.14+ / 0.15+）并加入 `PATH`。
+  2. 获取 Unicorn 预编译包（`pip install unicorn`），将 `site-packages/unicorn/include` 与 `unicorn.dll` 放入纯 ASCII 路径（默认 `C:/ucvendor/include` 与 `C:/ucvendor/unicorn.dll`；`build.ps1` 可自动完成此步骤）：
+     ```powershell
+     # PowerShell 一键导入 cgo 环境变量
+     . .\env.ps1 unicorn
+     go test -v -tags unicorn ./emulator
+     go build -tags unicorn -o bin\gonidbg.exe .\cmd\gonidbg
+     ```
+  > **为什么关闭 UBSan**：`zig cc` 默认启用 `-fsanitize=undefined`，cgo 编译需附带 `-fno-sanitize=undefined -fno-stack-protector`（已内置于 `env.ps1` / `build.ps1` / `build.sh`）。
+
+### 2.2 Windows VEH 与 Go 运行时异常冲突的架构级解法（`uc_shim.c`）
+
+在 Windows 上，`unicorn.dll` 使用 `VirtualAlloc(MEM_RESERVE)` 配合 **VEH（向量化异常处理）** 惰性提交 Guest 内存页；而 Go 运行时在自己管理的线程上会抢先拦截 `EXCEPTION_ACCESS_VIOLATION` 并直接触发 panic。
+
+`internal/emu/uc_shim.c` 通过**专属原生 C 线程 + 无锁/事件命令泵**彻底解决了这一冲突：
+- 每个 Unicorn 实例由 `CreateThread` 创建的原生 C 线程独占持有，所有 `uc_*` 调用均在该线程上 C→C 直接执行，其缺页异常 PC 位于 Go 栈之外，Go 运行时自动放行给 Unicorn VEH 完成惰性页提交。
+- 代码/中断/内存 Hook 回调本身已运行在该引擎线程上，`uc_shim.c` 自动识别当前线程身份并走直调快路径，支持在回调内部重入读写寄存器、内存甚至现场 `MemMap` 而不发生死锁。
+- Linux 下无此冲突（Go `sigfwdgo` 原生转发 `SIGSEGV`），编译期自动退化为零开销 C 直调。
+
+### 2.3 运行纯 Go 解释器 vs Unicorn 差分校准测试
 
 ```bash
-export CC="zig cc" CGO_ENABLED=1
-export CGO_CFLAGS="-IC:/ucvendor/include -fno-sanitize=undefined -fno-stack-protector"
-export CGO_CFLAGS_ALLOW='.*'
+# 默认抽样 20,000 条随机指令；可通过 GONIDBG_DIFF_N 扩大至百万级深度回归：
+go test -tags unicorn -run TestDiffUnicorn ./internal/emu
+GONIDBG_DIFF_N=1000000 GONIDBG_DIFF_SEED=7 go test -tags unicorn -timeout 2h -run TestDiffUnicorn ./internal/emu
 ```
 
-- `-fno-sanitize=undefined`:zig cc 默认开 UBSan,不关会在链接期缺 `__ubsan_*`。
-- 运行期定位 DLL:同目录放 `unicorn.dll`,或设 `GONIDBG_UNICORN=路径`,或回退 `C:/ucvendor/unicorn.dll`。
+---
 
-### Windows 构建(可编译)
+## 3. 接入 dynarmic C++20 JIT 引擎（`-tags dynarmic`，静态链接）
 
-```bash
-GOOS=windows go build -tags unicorn ./...
-go run -tags unicorn ./cmd/ucthread    # 最小引擎自检(裸 C 线程跑 add x0,#1 => 11)
-go run -tags unicorn ./cmd/bsmoke      # 经 emu.Backend 的完整自检
-```
+`dynarmic`（0BSD 宽松许可）是高性能 ARM64 JIT 引擎。`gonidbg` 通过 [`internal/emu/dyn_shim.cpp`](internal/emu/dyn_shim.cpp) 将其 C++20 接口封装为纯 C ABI，并提供宿主虚拟页表直访指针（JIT 代码直接读写宿主内存，仅在 `SVC` 时回到 Go）。
 
-### Linux 交叉编译(部署目标,推荐运行环境)
+### 3.1 一键构建 `dynarmic` 静态库（`build-dynarmic.sh`）
+
+仓库内置自动化构建脚本 `build-dynarmic.sh`（自动拉取源码与 Boost 头文件、应用 Clang 20 / `libc++` 兼容补丁，并用 `zig` 编译产出 `libdynarmic.a`、`libmcl.a`、`libfmt.a`、`libZydis.a`、`libZycore.a`）：
 
 ```bash
-CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \
-  GOOS=linux GOARCH=amd64 go build -tags unicorn -o gonidbg ./cmd/gonidbg
-# 目标机:apt install libunicorn 或带上 libunicorn.so;然后 ./gonidbg
-```
-
-## Windows / Linux 都能运行(关键:引擎跑在专属 C 线程)
-
-`unicorn.dll` 用 `VirtualAlloc(MEM_RESERVE)` + **VEH** 惰性提交 guest 内存页。难点:**Go 运行时在自己管理的线程上会抢先把这个访问异常当成崩溃**(实测:即便 cgo 注册 first=1 的 VEH 也抢不过;主线程上 `uc_mem_map` 直接崩)。
-
-**解法**([uc_shim.c](internal/emu/uc_shim.c)):把 unicorn 引擎**关在一个 `CreateThread` 起的专属 C 线程**里,Go 端每个后端操作经"命令泵"marshal 到该线程执行。要点:
-
-- 引擎线程上的 `uc_*` 是 **C→C 直调**,不经过 Go 的 cgocall SEH 包裹;其 fault 的 PC 落在 unicorn.dll 里 → Go 异常处理器放行 → unicorn 自己的 VEH 提交页面。
-- 中断/代码 hook 回调在引擎线程上运行;回调里再调后端(读写寄存器/内存、**甚至现场 mmap 新区**)会被检测到"已在引擎线程"从而直接执行,不入队、不死锁。
-- **已实测通过**([cmd/bsmoke](cmd/bsmoke/main.go)):`svc#0` 触发回调 → 回调内 `MemMap` 新区 + 读写 + 改寄存器 → 继续执行,`x0==16`、回写 `deadbeef` 正确。
-
-平台差异都在 C 里:**Linux 无此冲突**(Go 用 `sigfwdgo` 把 SIGSEGV 转给 unicorn),所以 Linux 版不用线程泵、直接调用。Go 侧代码完全一致。
-
-> 仍建议**生产部署在 Linux**(与原项目一致、性能/信号模型更自然);Windows 现在可以本地开发自测了。
-> `cmd/ucthread` 是最小验证(裸 C 线程跑通 `add x0,#1`);`cmd/bsmoke` 是经 `emu.Backend` 的完整自测(`-tags unicorn` 或 `-tags dynarmic` 都可跑)。
-
-## dynarmic 引擎(静态链接)
-
-dynarmic 是 ARM JIT(yuzu/citra/unidbg 同款),比 Unicorn 解释器快。它只有 C++20 API、无 C API,所以本项目用一层 C++ shim([`internal/emu/dyn_shim.cpp`](internal/emu/dyn_shim.cpp))包成 C ABI 给 cgo 调,并**静态链接**进二进制。guest 内存用页表回调实现(C++ 内,不跨 cgo),只有 SVC 才回到 Go。
-
-### 1. 一次性:vendoring + 编译 dynarmic 静态库
-
-一条命令(自动装 cmake/ninja、克隆 dynarmic、取 Boost 头、打 fmt/mcl 的 clang 兼容补丁、用 zig 编译,产物收集到 `C:/dynvendor`):
-
-```bash
+# Windows (Git Bash) 或 Linux：默认输出至 C:/dynvendor（可通过 DYN_VENDOR 自定义）
 ./build-dynarmic.sh
-# 关键环境变量:DYN_SRC(源码)、DYN_VENDOR(输出,默认 C:/dynvendor)、BOOST_VER、JOBS
 ```
 
-产物:`C:/dynvendor/lib/{libdynarmic,libmcl,libfmt,libZydis,libZycore}.a`。头文件直接用 dynarmic 源码树的 `…/src`。
+### 3.2 编译带 `dynarmic` 的二进制或双引擎合一二进制
 
-> 脚本里几个**绕坑**(zig=clang20 + libc++20 对老依赖较严):用 toolchain 文件钉死 `zig ar/ranlib`(否则 `CMAKE_AR-NOTFOUND`);patch fmt 关 consteval、去掉 libc++ 已删的 `<__std_stream>`;给 mcl 加一个 `std::integer_sequence` 具体特化。并行编译用 `-j4`(过高会触发 zig 缓存竞争 `error: Unexpected`)。
+- **Windows (PowerShell)**：
+  ```powershell
+  # 仅编入 interp + dynarmic（无任何外部 DLL 依赖！）
+  . .\env.ps1 dynarmic
+  go test -v -tags dynarmic ./emulator
+  go build -tags dynarmic -o bin\gonidbg.exe .\cmd\gonidbg
 
-### 1.5 预编译:不想自己编译 dynarmic
+  # 同时编入 interp + unicorn + dynarmic 三大引擎，运行期通过 -engine 任意切换
+  . .\env.ps1 both
+  go build -tags "unicorn dynarmic" -o bin\gonidbg.exe .\cmd\gonidbg
+  .\bin\gonidbg.exe -engine interp   examples\native\native.so fib 20
+  .\bin\gonidbg.exe -engine unicorn  examples\native\native.so fib 20
+  .\bin\gonidbg.exe -engine dynarmic examples\native\native.so fib 20
+  ```
 
-dynarmic 的收益明显(单次签名 2.1 ms vs 解释器 9.6 ms),但要 C++ 工具链、cmake、Boost 头文件和几个补丁。不想碰这些就有两条路:
-
-- 直接下 [Releases](https://github.com/sisi0318/gonidbg/releases) 里的预编译二进制。Linux x86-64、musl 全静态,约 7 MB 单文件,dynarmic 已经静态链进去,`interp` 也在里面;不需要 libc,也不需要在旁边放任何 `.so`。CI(`.github/workflows/release.yml`)就是这么打的。
-- 自己打一份同样的静态单文件:
-
-```bash
-ZIG_TARGET=x86_64-linux-musl DYN_VENDOR=~/dynvendor-musl ./build-dynarmic.sh
-PORTABLE=1 WITH_SERVER=1 DYN_VENDOR=~/dynvendor-musl ./build.sh
-# -> ./bin/gonidbg(CLI)和 ./bin/douyin(dy-server),都是全静态
-```
-
-`build-dynarmic.sh` 会把头文件一起 vendoring 到 `$DYN_VENDOR/include`,所以**编完之后 dynarmic 源码树可以删掉**,后续构建只认 `$DYN_VENDOR`。
-
-### 2. 用 dynarmic 构建 Go 服务
-
-```bash
-export CC="zig cc" CXX="zig c++" CGO_ENABLED=1 CGO_CFLAGS_ALLOW='.*'
-export CGO_CXXFLAGS="-IC:/dynsrc/src -std=c++20"
-export CGO_LDFLAGS="-LC:/dynvendor/lib -ldynarmic -lmcl -lfmt -lZydis -lZycore -lc++"
-go build -tags dynarmic -o bin/gonidbg.exe ./cmd/gonidbg            # 仅 dynarmic
-go run  -tags dynarmic ./cmd/gonidbg examples/native/native.so add 2 3
-```
-
-### 3. 两个引擎都编进一个二进制(运行期可切)
-
-合并两套 cgo flag(Unicorn 运行时加载,无需 `-l`;dynarmic 静态链接):
-
-```bash
-export CC="zig cc" CXX="zig c++" CGO_ENABLED=1 CGO_CFLAGS_ALLOW='.*'
-export CGO_CFLAGS="-IC:/ucvendor/include -fno-sanitize=undefined -fno-stack-protector"
-export CGO_CXXFLAGS="-IC:/dynsrc/src -std=c++20"
-export CGO_LDFLAGS="-LC:/dynvendor/lib -ldynarmic -lmcl -lfmt -lZydis -lZycore -lc++"
-go build -tags "unicorn dynarmic" -o bin/gonidbg.exe ./cmd/gonidbg
-
-./bin/gonidbg.exe -engine unicorn  examples/native/native.so add 2 3
-./bin/gonidbg.exe -engine dynarmic examples/native/native.so add 2 3   # 两引擎结果一致
-```
-
-> Windows 上 `build.ps1 -Dynarmic` / 任意平台 `WITH_DYNARMIC=1 ./build.sh` 会自动带上 dynarmic 引擎(需先跑过 `build-dynarmic.sh`)。
-> dynarmic 库用 zig(clang + libc++)编译,cgo 链接也用 zig,C++ ABI 一致;最终链接需 `-lc++`(zig 自带 libc++)。
+- **Linux 全静态单文件发布包（`musl` + `dynarmic` + `interp`）**：
+  构建出不依赖宿主机 `glibc`、无需携带任何 `.so`、可在任意 x86-64 Linux 容器（包括 `scratch` / `alpine`）直接运行的单文件二进制（与 `.github/workflows/release.yml` 完全一致）：
+  ```bash
+  ZIG_TARGET=x86_64-linux-musl DYN_VENDOR=$HOME/dynvendor-musl ./build-dynarmic.sh
+  PORTABLE=1 DYN_VENDOR=$HOME/dynvendor-musl ./build.sh
+  # 产物：./bin/gonidbg（ldd 显示 statically linked）
+  ```

@@ -1,7 +1,8 @@
 //go:build dynarmic
 
-// C++ implementation of the dyn_shim C ABI: a Dynarmic::A64::Jit plus an owned
-// guest-memory page map. See dyn_shim.h for the design rationale.
+// C++ implementation of the dyn_shim C ABI: a Dynarmic::A64::Jit backed by a
+// lazy-materialized direct page table, unmapped-access fault enforcement,
+// single-call FastCall, and O(materialized-writable) C++ memory snapshots.
 #include "dyn_shim.h"
 
 #include "dynarmic/interface/A64/a64.h"
@@ -9,7 +10,9 @@
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/interface/halt_reason.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -18,62 +21,154 @@
 
 using namespace Dynarmic;
 
-// Go trampolines (exported from dynarmic_cgo.go). Named goDyn* so they never
-// collide with the unicorn backend's goCodeHook/goIntrHook/goMemHook when both
-// engines are compiled into the same binary.
 extern "C" void goDynIntrHook(uint64_t cbid, uint32_t swi);
 extern "C" int  goDynMemHook(uint64_t cbid, int type, uint64_t addr, int size, int64_t value);
 
 namespace {
 
 constexpr uint64_t PAGE = 0x1000;
-
-// Guest address space bits for the direct page table. The signer's layout tops
-// out at the TLS block (~0xD001_0000), so 32 bits covers everything; addresses
-// beyond fall back to the slow callbacks (silently_mirror_page_table = false).
-// Table size = 2^(PT_BITS-12) pointers = 1M * 8 = 8 MiB per engine.
 constexpr unsigned PT_BITS = 32;
+constexpr size_t   PT_PAGES = size_t(1) << (PT_BITS - 12); // 1,048,576 pages (4 GiB)
 
-// Mem is the guest address space: a map of page-base -> 4 KiB host buffer, plus
-// a flat page table of those host pointers that dynarmic reads/writes DIRECTLY
-// from JIT'd code (no callback) — the difference between JIT speed and
-// interpreter speed. The unordered_map owns the buffers; ptbl mirrors them for
-// the fast path. Pages are created on map() and on any write; reads of unmapped
-// pages yield 0. Code fetches of an unmapped page return nullopt so dynarmic
-// raises a NoExecuteFault — that's how a return to the call sentinel stops a run.
+constexpr uint8_t PROT_READ   = 1;
+constexpr uint8_t PROT_WRITE  = 2;
+constexpr uint8_t PROT_EXEC   = 4;
+constexpr uint8_t FLAG_MAPPED = 0x80;
+
+// Unicorn-compatible memory fault codes passed to HookMemInvalid callbacks.
+constexpr int MEM_READ_UNMAPPED  = 19;
+constexpr int MEM_WRITE_UNMAPPED = 20;
+constexpr int MEM_FETCH_UNMAPPED = 21;
+
+bool is_all_zero(const uint8_t *p, size_t n) {
+	for (size_t i = 0; i < n; i++) {
+		if (p[i] != 0) return false;
+	}
+	return true;
+}
+
+struct RleSpan {
+	uint32_t start;
+	uint32_t count;
+	uint8_t  st;
+};
+
+struct SnapPage {
+	uint64_t pg;
+	uint8_t  st;
+	uint8_t *data; // owned 4 KiB copy
+};
+
+struct MemSnap {
+	uint64_t id = 0;
+	std::vector<RleSpan> rle;
+	std::unordered_map<uint64_t, uint8_t> hi_state;
+	std::unordered_map<uint64_t, size_t> index; // pg -> idx in pages
+	std::vector<SnapPage> pages;
+
+	~MemSnap() {
+		for (auto &sp : pages) std::free(sp.data);
+	}
+
+	uint8_t state_of(uint32_t pg) const {
+		auto it = std::upper_bound(rle.begin(), rle.end(), pg,
+			[](uint32_t p, const RleSpan &s) { return p < s.start; });
+		if (it == rle.begin()) return 0;
+		--it;
+		if (pg >= it->start && pg < it->start + it->count) return it->st;
+		return 0;
+	}
+};
+
+std::atomic<uint64_t> g_snap_seq{1};
+
 struct Mem {
-	std::unordered_map<uint64_t, uint8_t *> pages;
-	std::vector<void *> ptbl; // [va>>12] -> host page; consumed by config.page_table
+	std::unordered_map<uint64_t, uint8_t *> pages; // materialized non-zero / touched pages
+	std::vector<void *> ptbl;                      // [va>>12] -> host page ptr for JIT fastmem
+	std::vector<uint8_t> pstate;                   // [va>>12] -> FLAG_MAPPED | prot (low 4 GiB)
+	std::unordered_map<uint64_t, uint8_t> hi_state;
 
-	Mem() : ptbl(size_t(1) << (PT_BITS - 12), nullptr) {}
+	uint64_t active_snap_id = 0;
+	std::vector<uint8_t> dirty_mark;
+	std::vector<uint32_t> dirty_pgs;
+
+	Mem() : ptbl(PT_PAGES, nullptr), pstate(PT_PAGES, 0), dirty_mark(PT_PAGES, 0) {}
 
 	~Mem() {
 		for (auto &kv : pages) std::free(kv.second);
 	}
 
-	uint8_t *page(uint64_t va, bool create) {
-		uint64_t pg = va >> 12;
+	uint8_t get_state(uint64_t pg) const {
+		if (pg < PT_PAGES) return pstate[pg];
+		auto it = hi_state.find(pg);
+		return it != hi_state.end() ? it->second : 0;
+	}
+
+	void set_state(uint64_t pg, uint8_t st) {
+		if (pg < PT_PAGES) {
+			if (pstate[pg] != st) {
+				pstate[pg] = st;
+				if (active_snap_id != 0 && !dirty_mark[pg]) {
+					dirty_mark[pg] = 1;
+					dirty_pgs.push_back(static_cast<uint32_t>(pg));
+				}
+			}
+			return;
+		}
+		if (st == 0) hi_state.erase(pg);
+		else hi_state[pg] = st;
+	}
+
+	bool mapped(uint64_t va) const {
+		return (get_state(va >> 12) & FLAG_MAPPED) != 0;
+	}
+
+	uint8_t *find_page(uint64_t pg) const {
+		auto it = pages.find(pg);
+		return it != pages.end() ? it->second : nullptr;
+	}
+
+	uint8_t *materialize(uint64_t pg) {
 		auto it = pages.find(pg);
 		if (it != pages.end()) return it->second;
-		if (!create) return nullptr;
 		uint8_t *buf = static_cast<uint8_t *>(std::calloc(1, PAGE));
+		if (!buf) return nullptr;
 		pages[pg] = buf;
-		if (pg < ptbl.size()) ptbl[pg] = buf; // expose to the JIT fast path
+		if (pg < ptbl.size()) ptbl[pg] = buf;
 		return buf;
 	}
 
-	void map(uint64_t addr, uint64_t size) {
+	void map(uint64_t addr, uint64_t size, uint32_t prot) {
+		if (size == 0) return;
 		uint64_t a = addr & ~(PAGE - 1);
 		uint64_t end = (addr + size + PAGE - 1) & ~(PAGE - 1);
-		for (uint64_t p = a; p < end; p += PAGE) page(p, true);
+		uint8_t st = FLAG_MAPPED | static_cast<uint8_t>(prot & 7);
+		for (uint64_t p = a; p < end; p += PAGE) {
+			set_state(p >> 12, st);
+		}
+	}
+
+	void protect(uint64_t addr, uint64_t size, uint32_t prot) {
+		if (size == 0) return;
+		uint64_t a = addr & ~(PAGE - 1);
+		uint64_t end = (addr + size + PAGE - 1) & ~(PAGE - 1);
+		uint8_t pbits = static_cast<uint8_t>(prot & 7);
+		for (uint64_t p = a; p < end; p += PAGE) {
+			uint64_t pg = p >> 12;
+			if (get_state(pg) & FLAG_MAPPED) {
+				set_state(pg, FLAG_MAPPED | pbits);
+			}
+		}
 	}
 
 	void unmap(uint64_t addr, uint64_t size) {
+		if (size == 0) return;
 		uint64_t a = addr & ~(PAGE - 1);
 		uint64_t end = (addr + size + PAGE - 1) & ~(PAGE - 1);
 		for (uint64_t p = a; p < end; p += PAGE) {
 			uint64_t pg = p >> 12;
-			if (pg < ptbl.size()) ptbl[pg] = nullptr; // drop from the fast path first
+			set_state(pg, 0);
+			if (pg < ptbl.size()) ptbl[pg] = nullptr;
 			auto it = pages.find(pg);
 			if (it != pages.end()) {
 				std::free(it->second);
@@ -82,13 +177,15 @@ struct Mem {
 		}
 	}
 
-	bool mapped(uint64_t va) { return page(va, false) != nullptr; }
-
-	void read(uint64_t addr, void *dst, uint64_t n) {
+	bool host_read(uint64_t addr, void *dst, uint64_t n) const {
+		if (n == 0) return true;
+		for (uint64_t v = addr >> 12; v <= (addr + n - 1) >> 12; v++) {
+			if ((get_state(v) & FLAG_MAPPED) == 0) return false;
+		}
 		uint8_t *d = static_cast<uint8_t *>(dst);
 		for (uint64_t i = 0; i < n;) {
 			uint64_t va = addr + i;
-			uint8_t *pg = page(va, false);
+			uint8_t *pg = find_page(va >> 12);
 			uint64_t off = va & (PAGE - 1);
 			uint64_t chunk = PAGE - off;
 			if (chunk > n - i) chunk = n - i;
@@ -96,34 +193,66 @@ struct Mem {
 			else std::memset(d + i, 0, chunk);
 			i += chunk;
 		}
+		return true;
 	}
 
-	void write(uint64_t addr, const void *src, uint64_t n) {
+	bool host_write(uint64_t addr, const void *src, uint64_t n) {
+		if (n == 0) return true;
+		for (uint64_t v = addr >> 12; v <= (addr + n - 1) >> 12; v++) {
+			if ((get_state(v) & FLAG_MAPPED) == 0) return false;
+		}
 		const uint8_t *s = static_cast<const uint8_t *>(src);
 		for (uint64_t i = 0; i < n;) {
 			uint64_t va = addr + i;
-			uint8_t *pg = page(va, true); // writes create pages (heap/brk growth)
+			uint64_t pgIdx = va >> 12;
 			uint64_t off = va & (PAGE - 1);
 			uint64_t chunk = PAGE - off;
 			if (chunk > n - i) chunk = n - i;
+			uint8_t *pg = find_page(pgIdx);
+			if (!pg && is_all_zero(s + i, chunk)) {
+				i += chunk;
+				continue;
+			}
+			pg = materialize(pgIdx);
+			if (!pg) return false;
 			std::memcpy(pg + off, s + i, chunk);
+			i += chunk;
+		}
+		return true;
+	}
+
+	// Fast guest access used after mapping validation succeeds. Materializes
+	// touched pages into ptbl so subsequent JIT accesses run directly without
+	// entering C++ callbacks.
+	void guest_read_checked(uint64_t addr, void *dst, size_t n) {
+		uint8_t *d = static_cast<uint8_t *>(dst);
+		for (size_t i = 0; i < n;) {
+			uint64_t va = addr + i;
+			uint64_t off = va & (PAGE - 1);
+			size_t chunk = PAGE - off;
+			if (chunk > n - i) chunk = n - i;
+			uint8_t *pg = materialize(va >> 12);
+			if (pg) std::memcpy(d + i, pg + off, chunk);
+			else std::memset(d + i, 0, chunk);
 			i += chunk;
 		}
 	}
 
-	template <typename T>
-	T readT(uint64_t va) {
-		T v{};
-		read(va, &v, sizeof(T));
-		return v;
-	}
-	template <typename T>
-	void writeT(uint64_t va, T v) {
-		write(va, &v, sizeof(T));
+	void guest_write_checked(uint64_t addr, const void *src, size_t n) {
+		const uint8_t *s = static_cast<const uint8_t *>(src);
+		for (size_t i = 0; i < n;) {
+			uint64_t va = addr + i;
+			uint64_t off = va & (PAGE - 1);
+			size_t chunk = PAGE - off;
+			if (chunk > n - i) chunk = n - i;
+			uint8_t *pg = materialize(va >> 12);
+			if (pg) std::memcpy(pg + off, s + i, chunk);
+			i += chunk;
+		}
 	}
 };
 
-struct Engine; // fwd
+struct Engine;
 
 struct Callbacks final : public A64::UserCallbacks {
 	Engine *e = nullptr;
@@ -142,7 +271,6 @@ struct Callbacks final : public A64::UserCallbacks {
 	void MemoryWrite64(A64::VAddr v, std::uint64_t value) override;
 	void MemoryWrite128(A64::VAddr v, A64::Vector value) override;
 
-	// Single-core emulation: exclusive stores always succeed (do the write).
 	bool MemoryWriteExclusive8(A64::VAddr v, std::uint8_t value, std::uint8_t) override { MemoryWrite8(v, value); return true; }
 	bool MemoryWriteExclusive16(A64::VAddr v, std::uint16_t value, std::uint16_t) override { MemoryWrite16(v, value); return true; }
 	bool MemoryWriteExclusive32(A64::VAddr v, std::uint32_t value, std::uint32_t) override { MemoryWrite32(v, value); return true; }
@@ -165,67 +293,111 @@ struct Engine {
 	Callbacks cb;
 	A64::UserConfig config;
 	A64::Jit *jit = nullptr;
-	ExclusiveMonitor *monitor = nullptr; // required once the guest uses LDXR/STXR
+	ExclusiveMonitor *monitor = nullptr;
 
 	std::uint64_t tpidr_el0 = 0;
-	std::uint64_t until = 0;          // PC that means "call returned" -> stop
-	bool returned = false;            // the until-address trap fired (see ExceptionRaised)
-	std::uint64_t intr_cbid = 0;      // Go SVC hook id
-	std::uint64_t mem_cbid = 0;       // Go unmapped-access hook id
-	std::uint64_t budget = 0;         // remaining instruction budget (runaway guard)
-	bool stop_requested = false;      // dyn_emu_stop called from a callback
-	bool fault = false;               // unexpected NoExecuteFault (bad jump)
+	std::uint64_t until = 0;
+	bool returned = false;
+	std::uint64_t intr_cbid = 0;
+	std::uint64_t mem_cbid = 0;
+	std::uint64_t budget = 0;
+	bool stop_requested = false;
+	bool fault = false;
+
+	bool validate_guest_range(uint64_t va, size_t size, bool is_write, int64_t val) {
+		uint64_t first = va >> 12;
+		uint64_t last = (va + size - 1) >> 12;
+		for (uint64_t pg = first; pg <= last; pg++) {
+			if (mem.get_state(pg) & FLAG_MAPPED) continue;
+			uint64_t faultAddr = (pg == first) ? va : (pg << 12);
+			int typ = is_write ? MEM_WRITE_UNMAPPED : MEM_READ_UNMAPPED;
+			if (mem_cbid != 0 && goDynMemHook(mem_cbid, typ, faultAddr, static_cast<int>(size), val) != 0) {
+				if (mem.get_state(pg) & FLAG_MAPPED) continue;
+			}
+			fault = true;
+			jit->HaltExecution();
+			return false;
+		}
+		return true;
+	}
+
+	template <typename T>
+	T guest_read(uint64_t va) {
+		T v{};
+		if (!validate_guest_range(va, sizeof(T), false, 0)) return v;
+		mem.guest_read_checked(va, &v, sizeof(T));
+		return v;
+	}
+
+	template <typename T>
+	void guest_write(uint64_t va, T v, int64_t hookVal) {
+		if (!validate_guest_range(va, sizeof(T), true, hookVal)) return;
+		mem.guest_write_checked(va, &v, sizeof(T));
+	}
 };
 
-// ---- Callbacks -> Engine memory / Go --------------------------------------
 std::optional<std::uint32_t> Callbacks::MemoryReadCode(A64::VAddr vaddr) {
-	// Treat the call's `until` address as a no-execute trap so a return to it
-	// stops the run cleanly — works whether or not that page is mapped (unicorn's
-	// emu_start(begin, until) has this built in; dynarmic does not).
-	if (vaddr == e->until || !e->mem.mapped(vaddr)) return std::nullopt;
-	return e->mem.readT<std::uint32_t>(vaddr);
+	if (vaddr == e->until) return std::nullopt;
+	if (!e->mem.mapped(vaddr)) {
+		if (e->mem_cbid != 0 && goDynMemHook(e->mem_cbid, MEM_FETCH_UNMAPPED, vaddr, 4, 0) != 0 && e->mem.mapped(vaddr)) {
+			// Hook mapped the code page dynamically.
+		} else {
+			return std::nullopt;
+		}
+	}
+	std::uint32_t insn = 0;
+	e->mem.host_read(vaddr, &insn, sizeof(insn));
+	return insn;
 }
 
-std::uint8_t  Callbacks::MemoryRead8(A64::VAddr v)  { return e->mem.readT<std::uint8_t>(v); }
-std::uint16_t Callbacks::MemoryRead16(A64::VAddr v) { return e->mem.readT<std::uint16_t>(v); }
-std::uint32_t Callbacks::MemoryRead32(A64::VAddr v) { return e->mem.readT<std::uint32_t>(v); }
-std::uint64_t Callbacks::MemoryRead64(A64::VAddr v) { return e->mem.readT<std::uint64_t>(v); }
+std::uint8_t  Callbacks::MemoryRead8(A64::VAddr v)  { return e->guest_read<std::uint8_t>(v); }
+std::uint16_t Callbacks::MemoryRead16(A64::VAddr v) { return e->guest_read<std::uint16_t>(v); }
+std::uint32_t Callbacks::MemoryRead32(A64::VAddr v) { return e->guest_read<std::uint32_t>(v); }
+std::uint64_t Callbacks::MemoryRead64(A64::VAddr v) { return e->guest_read<std::uint64_t>(v); }
 A64::Vector   Callbacks::MemoryRead128(A64::VAddr v) {
-	A64::Vector r;
-	r[0] = e->mem.readT<std::uint64_t>(v);
-	r[1] = e->mem.readT<std::uint64_t>(v + 8);
+	A64::Vector r{0, 0};
+	if (!e->validate_guest_range(v, 16, false, 0)) return r;
+	e->mem.guest_read_checked(v, r.data(), 16);
 	return r;
 }
 
-void Callbacks::MemoryWrite8(A64::VAddr v, std::uint8_t value)   { e->mem.writeT<std::uint8_t>(v, value); }
-void Callbacks::MemoryWrite16(A64::VAddr v, std::uint16_t value) { e->mem.writeT<std::uint16_t>(v, value); }
-void Callbacks::MemoryWrite32(A64::VAddr v, std::uint32_t value) { e->mem.writeT<std::uint32_t>(v, value); }
-void Callbacks::MemoryWrite64(A64::VAddr v, std::uint64_t value) { e->mem.writeT<std::uint64_t>(v, value); }
+void Callbacks::MemoryWrite8(A64::VAddr v, std::uint8_t value)   { e->guest_write<std::uint8_t>(v, value, value); }
+void Callbacks::MemoryWrite16(A64::VAddr v, std::uint16_t value) { e->guest_write<std::uint16_t>(v, value, value); }
+void Callbacks::MemoryWrite32(A64::VAddr v, std::uint32_t value) { e->guest_write<std::uint32_t>(v, value, value); }
+void Callbacks::MemoryWrite64(A64::VAddr v, std::uint64_t value) { e->guest_write<std::uint64_t>(v, value, static_cast<int64_t>(value)); }
 void Callbacks::MemoryWrite128(A64::VAddr v, A64::Vector value) {
-	e->mem.writeT<std::uint64_t>(v, value[0]);
-	e->mem.writeT<std::uint64_t>(v + 8, value[1]);
+	if (!e->validate_guest_range(v, 16, true, static_cast<int64_t>(value[0]))) return;
+	e->mem.guest_write_checked(v, value.data(), 16);
 }
 
 void Callbacks::InterpreterFallback(A64::VAddr, size_t) {
-	// Never expected in practice; stop rather than silently misbehave.
 	e->fault = true;
 	e->jit->HaltExecution();
 }
 
 void Callbacks::CallSVC(std::uint32_t swi) {
-	goDynIntrHook(e->intr_cbid, swi); // Go reads x8/x0.. and services the syscall
+	goDynIntrHook(e->intr_cbid, swi);
 }
 
 void Callbacks::ExceptionRaised(A64::VAddr pc, A64::Exception exception) {
-	if (exception == A64::Exception::NoExecuteFault) {
-		// A code fetch hit an unmapped page. If it's the call sentinel, that's a
-		// normal return; otherwise it's a bad jump. Either way, stop.
+	switch (exception) {
+	case A64::Exception::NoExecuteFault:
 		if (pc != e->until) e->fault = true;
 		else e->returned = true;
 		e->jit->HaltExecution();
 		return;
+	case A64::Exception::Yield:
+	case A64::Exception::WaitForInterrupt:
+	case A64::Exception::WaitForEvent:
+	case A64::Exception::SendEvent:
+	case A64::Exception::SendEventLocal:
+		return; // architectural HINTs: benign no-ops in single-core user mode
+	default:
+		// Breakpoint (BRK), UnallocatedEncoding (UDF), MisalignedPC, etc.
+		e->fault = true;
+		e->jit->HaltExecution();
+		return;
 	}
-	// Other exceptions (hint instrs etc.) are not hooked by default; ignore.
 }
 
 void Callbacks::AddTicks(std::uint64_t ticks) {
@@ -235,24 +407,20 @@ void Callbacks::AddTicks(std::uint64_t ticks) {
 }
 
 std::uint64_t Callbacks::GetTicksRemaining() {
-	return e->budget; // 0 -> Run returns; dyn_emu_start reports DYN_ERR_RUN
+	return e->budget;
 }
 
 A64::Jit *make_jit(Engine *e) {
 	e->cb.e = e;
-	e->monitor = new ExclusiveMonitor(1); // single core (processor_id 0)
+	e->monitor = new ExclusiveMonitor(1);
 	e->config = A64::UserConfig{};
 	e->config.callbacks = &e->cb;
 	e->config.tpidr_el0 = &e->tpidr_el0;
-	e->config.global_monitor = e->monitor; // LDXR/STXR support (bionic atomics)
-	// Direct page-table memory: the JIT reads/writes mapped pages with plain host
-	// loads/stores (no callback) — this is what makes dynarmic fast. Callbacks
-	// remain the fallback for unmapped pages and accesses that straddle a page
-	// boundary (our pages aren't contiguous in host memory).
+	e->config.global_monitor = e->monitor;
 	e->config.page_table = e->mem.ptbl.data();
 	e->config.page_table_address_space_bits = PT_BITS;
-	e->config.silently_mirror_page_table = false; // out-of-range addr -> callback (correct)
-	e->config.absolute_offset_page_table = false; // host = ptbl[addr>>12] + (addr & 0xFFF)
+	e->config.silently_mirror_page_table = false;
+	e->config.absolute_offset_page_table = false;
 	e->config.detect_misaligned_access_via_page_table = 8 | 16 | 32 | 64 | 128;
 	e->config.only_detect_misalignment_via_page_table_on_page_boundary = true;
 	return new A64::Jit(e->config);
@@ -260,7 +428,6 @@ A64::Jit *make_jit(Engine *e) {
 
 } // namespace
 
-// ---- C ABI ----------------------------------------------------------------
 extern "C" {
 
 dyn_engine *dyn_new(void) {
@@ -287,7 +454,8 @@ const char *dyn_strerror(int code) {
 	case DYN_OK:        return "ok";
 	case DYN_ERR_REG:   return "bad register id";
 	case DYN_ERR_NOMEM: return "out of memory";
-	case DYN_ERR_RUN:   return "instruction budget exhausted before reaching return address";
+	case DYN_ERR_RUN:   return "execution faulted or exhausted instruction budget";
+	case DYN_ERR_MEM:   return "unmapped memory access";
 	default:            return "error";
 	}
 }
@@ -295,6 +463,10 @@ const char *dyn_strerror(int code) {
 int dyn_reg_read(dyn_engine *h, int regid, uint64_t *val) {
 	Engine *e = reinterpret_cast<Engine *>(h);
 	if (regid >= 0 && regid <= 30) { *val = e->jit->GetRegister((size_t)regid); return DYN_OK; }
+	if (regid >= DYN_REG_D0 && regid < DYN_REG_D0 + 8) {
+		*val = e->jit->GetVector((size_t)(regid - DYN_REG_D0))[0];
+		return DYN_OK;
+	}
 	switch (regid) {
 	case DYN_REG_SP:        *val = e->jit->GetSP(); return DYN_OK;
 	case DYN_REG_PC:        *val = e->jit->GetPC(); return DYN_OK;
@@ -307,7 +479,7 @@ int dyn_reg_read(dyn_engine *h, int regid, uint64_t *val) {
 int dyn_read_gpregs(dyn_engine *h, uint64_t *out) {
 	Engine *e = reinterpret_cast<Engine *>(h);
 	if (!e || !out) return DYN_ERR;
-	auto regs = e->jit->GetRegisters(); // x0..x30
+	auto regs = e->jit->GetRegisters();
 	for (int i = 0; i < 31; i++) out[i] = regs[i];
 	out[31] = e->jit->GetSP();
 	out[32] = e->jit->GetPC();
@@ -315,9 +487,24 @@ int dyn_read_gpregs(dyn_engine *h, uint64_t *out) {
 	return DYN_OK;
 }
 
+int dyn_read_vecregs(dyn_engine *h, uint64_t *out) {
+	Engine *e = reinterpret_cast<Engine *>(h);
+	if (!e || !out) return DYN_ERR;
+	auto vecs = e->jit->GetVectors();
+	for (size_t i = 0; i < 32; i++) {
+		out[i * 2]     = vecs[i][0];
+		out[i * 2 + 1] = vecs[i][1];
+	}
+	return DYN_OK;
+}
+
 int dyn_reg_write(dyn_engine *h, int regid, uint64_t val) {
 	Engine *e = reinterpret_cast<Engine *>(h);
 	if (regid >= 0 && regid <= 30) { e->jit->SetRegister((size_t)regid, val); return DYN_OK; }
+	if (regid >= DYN_REG_D0 && regid < DYN_REG_D0 + 8) {
+		e->jit->SetVector((size_t)(regid - DYN_REG_D0), A64::Vector{val, 0});
+		return DYN_OK;
+	}
 	switch (regid) {
 	case DYN_REG_SP:        e->jit->SetSP(val); return DYN_OK;
 	case DYN_REG_PC:        e->jit->SetPC(val); return DYN_OK;
@@ -331,23 +518,24 @@ int dyn_reg_write(dyn_engine *h, int regid, uint64_t val) {
 	return DYN_ERR_REG;
 }
 
-int dyn_mem_map(dyn_engine *h, uint64_t addr, uint64_t size, uint32_t /*prot*/) {
-	reinterpret_cast<Engine *>(h)->mem.map(addr, size);
+int dyn_mem_map(dyn_engine *h, uint64_t addr, uint64_t size, uint32_t prot) {
+	reinterpret_cast<Engine *>(h)->mem.map(addr, size, prot);
 	return DYN_OK;
 }
 int dyn_mem_unmap(dyn_engine *h, uint64_t addr, uint64_t size) {
 	reinterpret_cast<Engine *>(h)->mem.unmap(addr, size);
 	return DYN_OK;
 }
-int dyn_mem_protect(dyn_engine * /*h*/, uint64_t /*addr*/, uint64_t /*size*/, uint32_t /*prot*/) {
-	return DYN_OK; // memory is ours; protection is not enforced (no exec/prot faults needed on the sign path)
+int dyn_mem_protect(dyn_engine *h, uint64_t addr, uint64_t size, uint32_t prot) {
+	reinterpret_cast<Engine *>(h)->mem.protect(addr, size, prot);
+	return DYN_OK;
 }
 int dyn_mem_write(dyn_engine *h, uint64_t addr, const void *p, uint64_t n) {
-	reinterpret_cast<Engine *>(h)->mem.write(addr, p, n);
+	if (!reinterpret_cast<Engine *>(h)->mem.host_write(addr, p, n)) return DYN_ERR_MEM;
 	return DYN_OK;
 }
 int dyn_mem_read(dyn_engine *h, uint64_t addr, void *p, uint64_t n) {
-	reinterpret_cast<Engine *>(h)->mem.read(addr, p, n);
+	if (!reinterpret_cast<Engine *>(h)->mem.host_read(addr, p, n)) return DYN_ERR_MEM;
 	return DYN_OK;
 }
 
@@ -357,22 +545,31 @@ int dyn_emu_start(dyn_engine *h, uint64_t begin, uint64_t until) {
 	e->stop_requested = false;
 	e->fault = false;
 	e->returned = false;
-	e->budget = (1ull << 32); // runaway guard (~4e9 instructions)
+	e->budget = (1ull << 32);
 	e->jit->SetPC(begin);
-	e->jit->ClearHalt(); // clear any stale halt flag from a previous run
+	e->jit->ClearHalt();
 	e->jit->Run();
 	if (e->returned) {
-		// dynarmic's RaiseException does SetPC(pc + 4) before raising, so a
-		// NoExecuteFault leaves PC one instruction past the address that
-		// faulted. Put it back: the caller's contract is that PC == until means
-		// the call returned, and it reports anything else as a failed call.
 		e->jit->SetPC(e->until);
 	}
 	uint64_t pc = e->jit->GetPC();
-	if (e->stop_requested) return DYN_OK;            // explicit stop (e.g. exit_group)
-	if (e->fault) return DYN_ERR_RUN;                // bad jump / interpreter fallback
-	if (e->budget == 0 && pc != until) return DYN_ERR_RUN; // runaway guard
-	return DYN_OK;                                   // clean return to the sentinel
+	if (e->stop_requested) return DYN_OK;
+	if (e->fault) return DYN_ERR_RUN;
+	if (e->budget == 0 && pc != until) return DYN_ERR_RUN;
+	return DYN_OK;
+}
+
+int dyn_fast_call(dyn_engine *h, uint64_t begin, uint64_t until, const uint64_t *args, int nargs, uint64_t *x0Out, uint64_t *pcOut) {
+	Engine *e = reinterpret_cast<Engine *>(h);
+	if (nargs > 8) nargs = 8;
+	for (int i = 0; i < nargs; i++) {
+		e->jit->SetRegister((size_t)i, args[i]);
+	}
+	e->jit->SetRegister(30, until);
+	int rc = dyn_emu_start(h, begin, until);
+	if (x0Out) *x0Out = e->jit->GetRegister(0);
+	if (pcOut) *pcOut = e->jit->GetPC();
+	return rc;
 }
 
 int dyn_emu_stop(dyn_engine *h) {
@@ -384,15 +581,130 @@ int dyn_emu_stop(dyn_engine *h) {
 
 void dyn_flush_cache(dyn_engine *h) {
 	Engine *e = reinterpret_cast<Engine *>(h);
-	if (e && e->jit) e->jit->ClearCache(); // drop compiled blocks after a patch
+	if (e && e->jit) e->jit->ClearCache();
 }
 
 void dyn_set_intr_cb(dyn_engine *h, uint64_t cbid) { reinterpret_cast<Engine *>(h)->intr_cbid = cbid; }
 void dyn_set_mem_cb(dyn_engine *h, uint64_t cbid)  { reinterpret_cast<Engine *>(h)->mem_cbid = cbid; }
 
-// ---- CPU context save/restore (cooperative thread switching) ---------------
-// A full snapshot of the architectural register file. Vectors + FPCR/FPSR are
-// included so a thread suspended mid-SIMD (crypto) resumes correctly.
+// ---- Native C++ memory snapshot / restore ----------------------------------
+
+dyn_memsnap *dyn_mem_snapshot(dyn_engine *h) {
+	Engine *e = reinterpret_cast<Engine *>(h);
+	if (!e) return nullptr;
+	MemSnap *snap = new (std::nothrow) MemSnap();
+	if (!snap) return nullptr;
+	snap->id = g_snap_seq.fetch_add(1, std::memory_order_relaxed);
+
+	// 1) Run-length encode the 32-bit page-state array (~15 contiguous runs).
+	const auto &ps = e->mem.pstate;
+	uint32_t i = 0;
+	while (i < PT_PAGES) {
+		uint8_t st = ps[i];
+		uint32_t j = i + 1;
+		while (j < PT_PAGES && ps[j] == st) j++;
+		if (st != 0) {
+			snap->rle.push_back(RleSpan{i, j - i, st});
+		}
+		i = j;
+	}
+	snap->hi_state = e->mem.hi_state;
+
+	// 2) Copy materialized pages. Untouched lazy-zero pages (such as the 2,040+
+	//    unused pages of the 8 MiB stack) are not in e->mem.pages and cost 0 bytes.
+	snap->pages.reserve(e->mem.pages.size());
+	for (const auto &kv : e->mem.pages) {
+		uint64_t pg = kv.first;
+		uint8_t st = e->mem.get_state(pg);
+		if ((st & FLAG_MAPPED) == 0) continue;
+		uint8_t *copy = static_cast<uint8_t *>(std::malloc(PAGE));
+		if (!copy) {
+			delete snap;
+			return nullptr;
+		}
+		std::memcpy(copy, kv.second, PAGE);
+		snap->index[pg] = snap->pages.size();
+		snap->pages.push_back(SnapPage{pg, st, copy});
+	}
+	for (uint32_t pg : e->mem.dirty_pgs) e->mem.dirty_mark[pg] = 0;
+	e->mem.dirty_pgs.clear();
+	e->mem.active_snap_id = snap->id;
+	return reinterpret_cast<dyn_memsnap *>(snap);
+}
+
+int dyn_mem_restore(dyn_engine *h, const dyn_memsnap *s) {
+	Engine *e = reinterpret_cast<Engine *>(h);
+	const MemSnap *snap = reinterpret_cast<const MemSnap *>(s);
+	if (!e || !snap) return DYN_ERR;
+
+	bool codeModified = false;
+
+	// 1) Drop any pages materialized after the snapshot (stack growth, heap/mmap
+	//    scratch) and zero any snapshot lazy-zero page that materialized later.
+	for (auto it = e->mem.pages.begin(); it != e->mem.pages.end();) {
+		uint64_t pg = it->first;
+		if (snap->index.find(pg) == snap->index.end()) {
+			if ((e->mem.get_state(pg) & PROT_EXEC) != 0) codeModified = true;
+			if (pg < e->mem.ptbl.size()) e->mem.ptbl[pg] = nullptr;
+			std::free(it->second);
+			it = e->mem.pages.erase(it);
+		} else {
+			++it;
+		}
+	}
+
+	// 2) Restore materialized snapshot pages. Read-only pages whose protection
+	//    never changed during the call could not be written by JIT fastmem or
+	//    callbacks, so skip comparing/copying them entirely!
+	for (const auto &sp : snap->pages) {
+		uint8_t curSt = e->mem.get_state(sp.pg);
+		uint8_t *curBuf = e->mem.find_page(sp.pg);
+		if (!curBuf) {
+			curBuf = e->mem.materialize(sp.pg);
+			if (!curBuf) return DYN_ERR_NOMEM;
+			std::memcpy(curBuf, sp.data, PAGE);
+			if (sp.st & PROT_EXEC) codeModified = true;
+			continue;
+		}
+		bool wasNeverWritable = ((sp.st & PROT_WRITE) == 0) && (curSt == sp.st);
+		if (wasNeverWritable) continue;
+
+		if (std::memcmp(curBuf, sp.data, PAGE) != 0) {
+			std::memcpy(curBuf, sp.data, PAGE);
+			if ((sp.st & PROT_EXEC) || (curSt & PROT_EXEC)) codeModified = true;
+		}
+	}
+
+	// 3) Restore page mapping + protection table: O(dirtied pages) when rewinding
+	//    the active snapshot, avoiding a 1 MiB memset on every call.
+	if (e->mem.active_snap_id == snap->id) {
+		for (uint32_t pg : e->mem.dirty_pgs) {
+			e->mem.pstate[pg] = snap->state_of(pg);
+			e->mem.dirty_mark[pg] = 0;
+		}
+		e->mem.dirty_pgs.clear();
+	} else {
+		for (uint32_t pg : e->mem.dirty_pgs) e->mem.dirty_mark[pg] = 0;
+		e->mem.dirty_pgs.clear();
+		std::memset(e->mem.pstate.data(), 0, PT_PAGES);
+		for (const auto &span : snap->rle) {
+			std::memset(e->mem.pstate.data() + span.start, span.st, span.count);
+		}
+		e->mem.active_snap_id = snap->id;
+	}
+	e->mem.hi_state = snap->hi_state;
+
+	if (codeModified && e->jit) {
+		e->jit->ClearCache();
+	}
+	return DYN_OK;
+}
+
+void dyn_mem_snapshot_free(dyn_memsnap *s) {
+	delete reinterpret_cast<MemSnap *>(s);
+}
+
+// ---- CPU context save/restore ----------------------------------------------
 struct DynContext {
 	std::array<std::uint64_t, 31> regs;
 	std::array<A64::Vector, 32> vecs;

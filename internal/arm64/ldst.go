@@ -39,6 +39,8 @@ func decodeLdSt(in *inst, raw uint32, pc uint64) {
 		// Bit 23 selects the post-index variant, so it must stay out of the
 		// mask; bits 29:24 (001100) are what identify the group.
 		decodeSIMDMulti(in, raw)
+	case raw&0xbf000000 == 0x0d000000: // AdvSIMD load/store single structure
+		decodeSIMDSingle(in, raw)
 	}
 }
 
@@ -792,6 +794,137 @@ func opSIMDStoreMulti(c *CPU, i *inst) {
 				addr += uint64(esize)
 			}
 		}
+	}
+	c.simdAdvance(i, base, total)
+	c.PC += 4
+}
+
+// ---- AdvSIMD load/store single structure (lane & LD*R replicate) -----------
+
+func decodeSIMDSingle(in *inst, raw uint32) {
+	q := (raw >> 30) & 1
+	post := (raw >> 23) & 1
+	l := (raw >> 22) & 1
+	rbit := (raw >> 21) & 1
+	rm := (raw >> 16) & 31
+	if post == 0 && rm != 0 {
+		return
+	}
+	opcode := (raw >> 13) & 7
+	s := (raw >> 12) & 1
+	size := (raw >> 10) & 3
+	selem := int(((opcode&1)<<1)|rbit) + 1
+
+	var esize, index uint32
+	rep := false
+	switch opcode >> 1 {
+	case 0: // 8-bit lane
+		esize = 1
+		index = q<<3 | s<<2 | size
+	case 1: // 16-bit lane
+		if size&1 != 0 {
+			return
+		}
+		esize = 2
+		index = q<<2 | s<<1 | (size >> 1)
+	case 2: // 32-bit or 64-bit lane
+		switch size {
+		case 0:
+			esize = 4
+			index = q<<1 | s
+		case 1:
+			if s != 0 {
+				return
+			}
+			esize = 8
+			index = q
+		default:
+			return
+		}
+	case 3: // LD1R..LD4R (load & replicate)
+		if l == 0 || s != 0 {
+			return
+		}
+		esize = 1 << size
+		rep = true
+	}
+
+	in.rd = uint8(raw & 31)
+	in.rn = xsp(raw >> 5)
+	in.sz = uint8(esize)
+	in.sh = uint8(selem)
+	in.ra = uint8(index)
+	in.amt = uint8(8 << q) // vector byte width for LD*R
+	if post == 1 {
+		if rm == 31 {
+			in.cond = modePost
+			in.imm = uint64(selem) * uint64(esize)
+		} else {
+			in.cond = modeReg
+			in.rm = xr(rm)
+		}
+	} else {
+		in.cond = modeOff
+	}
+
+	switch {
+	case rep:
+		in.fn = opSIMDLoadSingleRep
+	case l == 1:
+		in.fn = opSIMDLoadSingle
+	default:
+		in.fn = opSIMDStoreSingle
+	}
+}
+
+func opSIMDLoadSingle(c *CPU, i *inst) {
+	base := c.R[i.rn]
+	esize, selem, idx := int(i.sz), int(i.sh), int(i.ra)
+	total := esize * selem
+	c.Mem.guestPage(MemRead, base, total, 0)
+	var vals [4]uint64
+	for r := 0; r < selem; r++ {
+		vals[r] = c.Mem.ReadN(base+uint64(r*esize), esize)
+	}
+	for r := 0; r < selem; r++ {
+		reg := (int(i.rd) + r) & 31
+		out := c.V[reg]
+		setLane(&out, esize, idx, vals[r])
+		c.V[reg] = out
+	}
+	c.simdAdvance(i, base, total)
+	c.PC += 4
+}
+
+func opSIMDLoadSingleRep(c *CPU, i *inst) {
+	base := c.R[i.rn]
+	esize, selem := int(i.sz), int(i.sh)
+	lanes := int(i.amt) / esize
+	total := esize * selem
+	c.Mem.guestPage(MemRead, base, total, 0)
+	var vals [4]uint64
+	for r := 0; r < selem; r++ {
+		vals[r] = c.Mem.ReadN(base+uint64(r*esize), esize)
+	}
+	for r := 0; r < selem; r++ {
+		var out Vec
+		for l := 0; l < lanes; l++ {
+			setLane(&out, esize, l, vals[r])
+		}
+		c.V[(int(i.rd)+r)&31] = out
+	}
+	c.simdAdvance(i, base, total)
+	c.PC += 4
+}
+
+func opSIMDStoreSingle(c *CPU, i *inst) {
+	base := c.R[i.rn]
+	esize, selem, idx := int(i.sz), int(i.sh), int(i.ra)
+	total := esize * selem
+	c.Mem.checkWrite(base, total)
+	for r := 0; r < selem; r++ {
+		v := getLane(c.V[(int(i.rd)+r)&31], esize, idx)
+		c.Mem.WriteN(base+uint64(r*esize), esize, v)
 	}
 	c.simdAdvance(i, base, total)
 	c.PC += 4

@@ -106,7 +106,19 @@ static void mem_read_tramp(uc_engine *uc, uc_mem_type type, uint64_t addr, int s
 enum {
 	OP_REGREAD=1, OP_REGWRITE, OP_MAP, OP_UNMAP, OP_PROTECT, OP_WRITE, OP_READ,
 	OP_START, OP_STOP, OP_HOOKCODE, OP_HOOKINTR, OP_HOOKMEM, OP_HOOKDEL, OP_FLUSH,
-	OP_CTXALLOC, OP_CTXSAVE, OP_CTXRESTORE, OP_CTXFREE, OP_READGP, OP_QUIT, OP_HOOKMEMRD, OP_HOOKMEMWR
+	OP_CTXALLOC, OP_CTXSAVE, OP_CTXRESTORE, OP_CTXFREE, OP_READGP, OP_QUIT, OP_HOOKMEMRD, OP_HOOKMEMWR,
+	OP_READVEC, OP_FASTCALL
+};
+
+static const int VEC_REG_IDS[32] = {
+	UC_ARM64_REG_Q0,  UC_ARM64_REG_Q1,  UC_ARM64_REG_Q2,  UC_ARM64_REG_Q3,
+	UC_ARM64_REG_Q4,  UC_ARM64_REG_Q5,  UC_ARM64_REG_Q6,  UC_ARM64_REG_Q7,
+	UC_ARM64_REG_Q8,  UC_ARM64_REG_Q9,  UC_ARM64_REG_Q10, UC_ARM64_REG_Q11,
+	UC_ARM64_REG_Q12, UC_ARM64_REG_Q13, UC_ARM64_REG_Q14, UC_ARM64_REG_Q15,
+	UC_ARM64_REG_Q16, UC_ARM64_REG_Q17, UC_ARM64_REG_Q18, UC_ARM64_REG_Q19,
+	UC_ARM64_REG_Q20, UC_ARM64_REG_Q21, UC_ARM64_REG_Q22, UC_ARM64_REG_Q23,
+	UC_ARM64_REG_Q24, UC_ARM64_REG_Q25, UC_ARM64_REG_Q26, UC_ARM64_REG_Q27,
+	UC_ARM64_REG_Q28, UC_ARM64_REG_Q29, UC_ARM64_REG_Q30, UC_ARM64_REG_Q31,
 };
 
 // GP register ids read by OP_READGP, in trace order: x0..x30, sp, pc, nzcv.
@@ -181,6 +193,41 @@ static void ucs_dispatch(ucs_engine *e, ucs_cmd *c){
 			uc_err e1 = P_rr(uc, GP_REG_IDS[i], &out[i]);
 			if (e1 != UC_ERR_OK) rr = e1;
 		}
+		c->ret = rr;
+		break;
+	}
+	case OP_READVEC: {
+		uint64_t *out = (uint64_t*)c->ptr;
+		uc_err rr = UC_ERR_OK;
+		for (int i = 0; i < 32; i++) {
+			uc_err e1 = P_rr(uc, VEC_REG_IDS[i], &out[i * 2]);
+			if (e1 != UC_ERR_OK) rr = e1;
+		}
+		c->ret = rr;
+		break;
+	}
+	case OP_FASTCALL: {
+		const uint64_t *args = (const uint64_t*)c->cptr;
+		int nargs = (int)c->a2;
+		if (nargs > 8) nargs = 8;
+		uc_err rr = UC_ERR_OK;
+		for (int i = 0; i < nargs; i++) {
+			uint64_t v = args[i];
+			rr = P_rw(uc, GP_REG_IDS[i], &v);
+			if (rr != UC_ERR_OK) { c->ret = rr; break; }
+		}
+		if (rr == UC_ERR_OK) {
+			uint64_t lr = c->a1;
+			rr = P_rw(uc, UC_ARM64_REG_X30, &lr);
+		}
+		if (rr == UC_ERR_OK) {
+			rr = P_start(uc, c->a0, c->a1, 0, 0);
+		}
+		uint64_t x0 = 0, pc = 0;
+		P_rr(uc, UC_ARM64_REG_X0, &x0);
+		P_rr(uc, UC_ARM64_REG_PC, &pc);
+		c->rval = x0;
+		c->a3 = pc;
 		c->ret = rr;
 		break;
 	}
@@ -326,6 +373,17 @@ void ucs_context_free(ucs_engine *e, void *ctx){
 uc_err ucs_read_gpregs(ucs_engine *e, uint64_t *out){
 	ucs_cmd c; memset(&c,0,sizeof(c)); c.op=OP_READGP; c.ptr=out;
 	ucs_run(e,&c); return c.ret;
+}
+uc_err ucs_read_vecregs(ucs_engine *e, uint64_t *out){
+	ucs_cmd c; memset(&c,0,sizeof(c)); c.op=OP_READVEC; c.ptr=out;
+	ucs_run(e,&c); return c.ret;
+}
+uc_err ucs_fast_call(ucs_engine *e, uint64_t b, uint64_t u, const uint64_t *args, int nargs, uint64_t *x0Out, uint64_t *pcOut){
+	ucs_cmd c; memset(&c,0,sizeof(c)); c.op=OP_FASTCALL; c.a0=b; c.a1=u; c.a2=(uint64_t)nargs; c.cptr=args;
+	ucs_run(e,&c);
+	if (x0Out) *x0Out = c.rval;
+	if (pcOut) *pcOut = c.a3;
+	return c.ret;
 }
 uc_err ucs_hook_code(ucs_engine *e, uint64_t *out, uint64_t b, uint64_t en, uint64_t cbid){
 	ucs_cmd c; memset(&c,0,sizeof(c)); c.op=OP_HOOKCODE; c.a0=b; c.a1=en; c.cbid=cbid;

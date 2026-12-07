@@ -52,12 +52,46 @@ const (
 	RegX8
 	RegX9
 	RegX10
-	RegX23 // used by the crypto register-dump hook in the host app
+	RegX11
+	RegX12
+	RegX13
+	RegX14
+	RegX15
+	RegX16
+	RegX17
+	RegX18
+	RegX19
+	RegX20
+	RegX21
+	RegX22
+	RegX23
+	RegX24
+	RegX25
+	RegX26
+	RegX27
+	RegX28
+	RegX29
+	RegX30
 	RegSP
 	RegPC
-	RegLR // X30
 	RegNZCV
 	RegTPIDR_EL0
+	// Scalar 64-bit floating-point / SIMD low-half registers D0..D7 (AAPCS64
+	// float/double argument and return registers; writing Di zeroes upper 64 bits
+	// of Vi per architectural scalar write rules).
+	RegD0
+	RegD1
+	RegD2
+	RegD3
+	RegD4
+	RegD5
+	RegD6
+	RegD7
+)
+
+const (
+	RegFP = RegX29
+	RegLR = RegX30
 )
 
 // CodeHookFunc fires for each hooked instruction/range. addr is the guest PC,
@@ -178,3 +212,27 @@ func HasCodeHooks(b Backend) bool {
 // CPUContext is an opaque, backend-specific snapshot of the full guest CPU
 // register file (see Backend.SaveContext). Free releases it.
 type CPUContext interface{ Free() error }
+
+// MemSnapshot is an opaque backend-managed memory snapshot (e.g. dirty-page
+// copy-on-write on the pure-Go interpreter).
+type MemSnapshot interface{ Free() }
+
+// MemSnapshotter is optionally implemented by backends that can snapshot and
+// restore their guest address space faster than bulk MemRead/MemWrite.
+type MemSnapshotter interface {
+	SnapshotMem() (MemSnapshot, error)
+	RestoreMem(MemSnapshot) error
+}
+
+// VecReader is optionally implemented by backends that can read all 32
+// 128-bit SIMD/FP registers V0..V31 in one call (used by the debugger).
+type VecReader interface {
+	ReadVecRegs() ([32][2]uint64, error)
+}
+
+// FastCaller is optionally implemented by backends to collapse setting X0..X7
+// (up to len(args)), setting LR = until, running [addr, until), and reading
+// back (X0, PC) into a single backend operation.
+type FastCaller interface {
+	FastCall(addr, until uint64, args []uint64) (x0, pc uint64, err error)
+}

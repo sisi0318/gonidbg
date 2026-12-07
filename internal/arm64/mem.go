@@ -55,9 +55,10 @@ const (
 var zeroPage [PageSize]byte
 
 type page struct {
-	data *[PageSize]byte // nil until first written: reads as zeros
-	prot uint8
-	code *codePage // decoded instructions, nil until executed
+	data  *[PageSize]byte // nil until first written: reads as zeros
+	prot  uint8
+	dirty bool      // modified since the active MemSnapshot
+	code  *codePage // decoded instructions, nil until executed
 }
 
 type (
@@ -112,6 +113,10 @@ type Memory struct {
 	invalid []*invalidHook
 	rhooks  []*memHook
 	whooks  []*memHook
+
+	trackDirty bool
+	snapGen    uint64
+	dirtyVPNs  []uint64
 
 	pc *uint64 // the CPU's PC, for fault reports
 }
@@ -197,7 +202,12 @@ func (m *Memory) Map(addr, size uint64, prot int) error {
 		}
 	}
 	for v := lo; v < hi; v++ {
-		m.setPage(v, &page{prot: uint8(prot)})
+		p := &page{prot: uint8(prot)}
+		if m.trackDirty {
+			p.dirty = true
+			m.dirtyVPNs = append(m.dirtyVPNs, v)
+		}
+		m.setPage(v, p)
 	}
 	return nil
 }
@@ -222,6 +232,11 @@ func (m *Memory) Unmap(addr, size uint64) error {
 		return err
 	}
 	for v := lo; v < hi; v++ {
+		if m.trackDirty {
+			if p := m.lookup(v); p != nil && !p.dirty {
+				m.dirtyVPNs = append(m.dirtyVPNs, v)
+			}
+		}
 		m.setPage(v, nil)
 	}
 	m.flushTLB()
@@ -238,7 +253,9 @@ func (m *Memory) Protect(addr, size uint64, prot int) error {
 		return err
 	}
 	for v := lo; v < hi; v++ {
-		m.lookup(v).prot = uint8(prot)
+		p := m.lookup(v)
+		m.markDirty(v, p)
+		p.prot = uint8(prot)
 	}
 	m.flushTLB()
 	return nil
@@ -247,8 +264,16 @@ func (m *Memory) Protect(addr, size uint64, prot int) error {
 // Mapped reports whether addr is mapped.
 func (m *Memory) Mapped(addr uint64) bool { return m.lookup(addr>>PageBits) != nil }
 
+func (m *Memory) markDirty(vpn uint64, p *page) {
+	if m.trackDirty && p != nil && !p.dirty {
+		p.dirty = true
+		m.dirtyVPNs = append(m.dirtyVPNs, vpn)
+	}
+}
+
 // writable returns p's backing array, allocating it on first use.
 func (m *Memory) writable(vpn uint64, p *page) *[PageSize]byte {
+	m.markDirty(vpn, p)
 	if p.data == nil {
 		p.data = new([PageSize]byte)
 		// a read TLB entry may still point at the shared zero page
@@ -330,10 +355,155 @@ func (m *Memory) HostWrite(addr uint64, src []byte) error {
 		off := int(a & pageMask)
 		n := min(PageSize-off, len(src)-i)
 		vpn := a >> PageBits
-		copy(m.writable(vpn, m.lookup(vpn))[off:], src[i:i+n])
+		p := m.lookup(vpn)
+		chunk := src[i : i+n]
+		if p.data == nil && isAllZero(chunk) {
+			i += n
+			continue
+		}
+		copy(m.writable(vpn, p)[off:], chunk)
 		i += n
 	}
 	return nil
+}
+
+func isAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ---- dirty-page snapshots --------------------------------------------------
+
+type snapPage struct {
+	prot uint8
+	data *[PageSize]byte // nil = lazy zero page
+}
+
+// MemSnapshot is a page-granular image of the entire guest address space.
+// Unallocated zero pages cost no backing storage, and restoring the active
+// snapshot touches only pages dirtied, mapped, unmapped, or reprotected since
+// the snapshot — keeping decoded code pages intact across pooled calls.
+type MemSnapshot struct {
+	gen   uint64
+	pages map[uint64]snapPage
+}
+
+// SnapshotPages captures all mapped pages and arms dirty-page tracking.
+func (m *Memory) SnapshotPages() *MemSnapshot {
+	pages := make(map[uint64]snapPage, 1024)
+	for i1, l2 := range m.l1 {
+		if l2 == nil {
+			continue
+		}
+		for i2, l3 := range l2 {
+			if l3 == nil {
+				continue
+			}
+			for i3, p := range l3 {
+				if p == nil {
+					continue
+				}
+				vpn := uint64(i1)<<24 | uint64(i2)<<12 | uint64(i3)
+				var d *[PageSize]byte
+				if p.data != nil {
+					cp := *p.data
+					d = &cp
+				}
+				pages[vpn] = snapPage{prot: p.prot, data: d}
+				p.dirty = false
+			}
+		}
+	}
+	m.snapGen++
+	m.trackDirty = true
+	m.dirtyVPNs = m.dirtyVPNs[:0]
+	m.flushTLB()
+	return &MemSnapshot{gen: m.snapGen, pages: pages}
+}
+
+// RestorePages rewinds the address space to snap. When snap is the active
+// generation, only pages recorded in dirtyVPNs are touched (O(dirty)).
+func (m *Memory) RestorePages(snap *MemSnapshot) {
+	if snap.gen == m.snapGen && m.trackDirty {
+		for _, vpn := range m.dirtyVPNs {
+			sp, ok := snap.pages[vpn]
+			if !ok {
+				m.setPage(vpn, nil)
+				continue
+			}
+			p := m.lookup(vpn)
+			if p == nil {
+				p = &page{}
+				m.setPage(vpn, p)
+			}
+			p.prot = sp.prot
+			p.dirty = false
+			if sp.data == nil {
+				if p.data != nil {
+					p.data = nil
+					p.code = nil
+				}
+			} else {
+				if p.data == nil {
+					p.data = new([PageSize]byte)
+				}
+				*p.data = *sp.data
+				p.code = nil
+			}
+		}
+	} else {
+		// Full reconciliation (switching between multiple distinct snapshots).
+		for i1, l2 := range m.l1 {
+			if l2 == nil {
+				continue
+			}
+			for i2, l3 := range l2 {
+				if l3 == nil {
+					continue
+				}
+				for i3, p := range l3 {
+					if p == nil {
+						continue
+					}
+					vpn := uint64(i1)<<24 | uint64(i2)<<12 | uint64(i3)
+					if _, ok := snap.pages[vpn]; !ok {
+						l3[i3] = nil
+					}
+				}
+			}
+		}
+		for vpn, sp := range snap.pages {
+			p := m.lookup(vpn)
+			if p == nil {
+				p = &page{}
+				m.setPage(vpn, p)
+			}
+			p.prot = sp.prot
+			p.dirty = false
+			if sp.data == nil {
+				if p.data != nil {
+					p.data = nil
+					p.code = nil
+				}
+			} else {
+				if p.data == nil {
+					p.data = new([PageSize]byte)
+				}
+				if *p.data != *sp.data {
+					*p.data = *sp.data
+					p.code = nil
+				}
+			}
+		}
+		m.snapGen = snap.gen
+	}
+	m.trackDirty = true
+	m.dirtyVPNs = m.dirtyVPNs[:0]
+	m.flushTLB()
 }
 
 func (m *Memory) hostCheck(op string, addr, n uint64) error {

@@ -4,244 +4,441 @@
 
 [![CI](https://github.com/sisi0318/gonidbg/actions/workflows/ci.yml/badge.svg)](https://github.com/sisi0318/gonidbg/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/sisi0318/gonidbg.svg)](https://pkg.go.dev/github.com/sisi0318/gonidbg)
+[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B%20(zero%20deps)-00ADD8.svg)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-gonidbg is a small Go reimplementation of [unidbg](https://github.com/zhkl0228/unidbg): it loads an Android AArch64 native library (`.so`) and calls its functions on your host machine, without a JVM, a device, or Android. It sets up just enough of an Android process around the `.so` (a dynamic linker, real bionic libc, a subset of Linux syscalls, and a JNI/JavaVM) so you can call the library's exports from Go and read and write its memory.
+**gonidbg** is a high-performance, zero-dependency **Android AArch64 native library (`.so`) emulator in pure Go**, inspired by [unidbg](https://github.com/zhkl0228/unidbg). It executes unmodified Android ARM64 shared libraries directly on your host machine—**without a JVM, an Android device, or external Go module dependencies**.
 
-Like unidbg, the CPU engine is swappable, and one of them is built in: a pure-Go AArch64 interpreter with no external dependencies, so `CGO_ENABLED=0 go build` gives a single binary that still executes real AArch64 code. You can also plug in [Unicorn](https://www.unicorn-engine.org/) or a statically linked [dynarmic](https://github.com/lioncash/dynarmic) JIT. You decide which ones to compile in, and which one to use at runtime.
+A plain `CGO_ENABLED=0 go build` produces a single self-contained binary powered by a built-in pure-Go AArch64 interpreter (complete with ARMv8 Cryptographic Extensions and a built-in disassembler), real AOSP `bionic` (`libc`/`libm`/`libdl` plus recursive `DT_NEEDED` auto-loading), 65+ Linux syscalls, a full ~232-slot `JNIEnv`/`JavaVM` bridge, **sub-microsecond (~0.62 µs) dirty-page `Snapshot`/`Restore`**, and a concurrency-safe worker `Pool`. When maximum raw throughput is needed, you can optionally compile in [Unicorn2](https://www.unicorn-engine.org/) or a statically linked [dynarmic](https://github.com/lioncash/dynarmic) C++20 JIT.
 
 ```go
-e, _ := emulator.New(emulator.Config{SOPath: "libfoo.so"})
-defer e.Close()
-sum, _ := e.CallSymbol("add", 2, 3) // -> 5, executed as real AArch64 code
-```
+package main
 
-> Current status: all three engines work end to end. They load and link bionic and the target `.so`, run `init_array` and `JNI_OnLoad`, call exports, and handle syscalls and JNI. It's only a subset of unidbg, so see [Compared to unidbg](#compared-to-unidbg) for what's missing.
+import (
+	"fmt"
+	"github.com/sisi0318/gonidbg/emulator"
+)
+
+func main() {
+	e, err := emulator.New(emulator.Config{SOPath: "examples/native/native.so"})
+	if err != nil {
+		panic(err)
+	}
+	defer e.Close()
+
+	sum, _ := e.CallSymbol("add", 2, 3) // -> 5 (executed as real AArch64 machine code)
+	fmt.Println("sum =", int32(sum))
+}
+```
 
 ---
 
-## Why
+## Contents
 
-unidbg is the de-facto tool for emulating Android native libraries, but it runs on a JVM and pulls in a fairly large stack. gonidbg tries to do the core of the same job in Go:
+- [Why gonidbg?](#why-gonidbg)
+- [Architecture & Virtual Memory Layout](#architecture--virtual-memory-layout)
+- [Feature Matrix](#feature-matrix)
+- [Quick Start & CLI Suite](#quick-start--cli-suite)
+- [Go Library Cookbook](#go-library-cookbook)
+  - [1. Calling Exports, Offsets, and JNI Methods](#1-calling-exports-offsets-and-jni-methods)
+  - [2. Modeling Java (JNI Handlers & DEX / APK Metadata)](#2-modeling-java-jni-handlers--dex--apk-metadata)
+  - [3. Sub-Microsecond Snapshots & Concurrent Worker Pools](#3-sub-microsecond-snapshots--concurrent-worker-pools)
+  - [4. Function Replacement, Inline Hooks, VFS & Properties](#4-function-replacement-inline-hooks-vfs--properties)
+  - [5. Built-in Disassembler, Tenet-Style Tracing & Console Debugger](#5-built-in-disassembler-tenet-style-tracing--console-debugger)
+- [CPU Engines & Benchmarks](#cpu-engines--benchmarks)
+- [unidbg → gonidbg Migration Cheatsheet](#unidbg--gonidbg-migration-cheatsheet)
+- [Repository Layout](#repository-layout)
+- [Building & Testing](#building--testing)
+- [Credits, License & Disclaimer](#credits-license--disclaimer)
 
-- No JVM. The build output is a single Go binary, so startup is fast and memory use is low.
-- Works with no dependencies. `CGO_ENABLED=0 go build ./cmd/gonidbg` produces a binary that loads a `.so` and executes its native code, with no zig, no `unicorn.dll` and no C toolchain.
-- Swappable engine. The built-in pure-Go interpreter (`interp`) is always there; Unicorn is stable and becomes the default once installed; dynarmic is a JIT and much faster on warm calls. Choose at build time or at runtime, much like unidbg's backends.
-- Reuses real bionic. It loads and emulates `libc/libm/libdl` from an AOSP sysroot instead of reimplementing libc.
-- Small codebase. The framework itself is a few thousand lines of reasonably readable Go; the CPU layer is a pure-Go AArch64 interpreter plus two thin shims for the external engines.
+---
 
-## Features
+## Why gonidbg?
 
-- AArch64 ELF loading + dynamic linking (`RELATIVE` / `JUMP_SLOT` / `GLOB_DAT` / `ABS64`), `DT_INIT` + `init_array`.
-- Real bionic `libc/libm/libdl` reuse (bundled AOSP sdk23 sysroot); cross-module symbol resolution.
-- Linux/AArch64 syscall subset (mmap/mprotect/openat/read/write/clock_gettime/getrandom/futex/…), served against a small virtual filesystem (`/system/lib64`, `/proc/self/*`, properties, tzdata).
-- JNI/JavaVM: a guest `JNIEnv`/`JavaVM` whose calls trap back to a Go handler you implement (`FindClass`, `GetMethodID`, `Call*Method*`, `RegisterNatives`, strings, byte arrays, …).
-- Call native functions by symbol or by module offset, pass up to 8 integer args, and read the return value.
-- Replace a native function with a Go callback (`Replace`, entry hook), or **inline hook** (`HookAddr`, per-instruction) to rewrite registers / redirect PC; both invalidate the code cache automatically.
-- Range and memory-access hooks: `HookRange`, `HookMemRead`, `HookMemWrite`.
-- **Snapshot / restore**: take a `Snapshot` once after init, then `Restore` before each reused call to rewind CPU, writable memory and brk to a pristine state (for pooled sign services).
-- **Console debugger**: breakpoints / single-step / registers / memory (I/O is injectable for scripting).
-- Load **real class/method/field metadata from a classes.dex** (`Config.DexPath` / `LoadDex`): FindClass/GetMethodID/GetFieldID resolve against true signatures and superclasses (metadata only, no bytecode).
-- Memory helpers: alloc, read/write bytes, C-strings, and LE integers.
-- Per-instruction trace, plus a full instruction-stream trace (`TraceInsns`: per-instruction offset + opcode + register deltas + call/syscall annotations, Tenet-style, diffable against a real-device trace).
-- Selectable engine: the pure-Go interpreter needs no build tag; add `-tags unicorn` and/or `-tags dynarmic`, then choose at runtime with `-engine` / `$GONIDBG_ENGINE`.
+| Dimension | Java `unidbg` | `gonidbg` |
+|---|---|---|
+| **Runtime & Deployment** | Full JDK/JVM + dozens of Maven JARs | **Single native Go binary** (`go.mod` has zero external dependencies) |
+| **Cold Boot Latency** | ~1,000 – 3,000 ms (JVM startup + classloading) | **~3.5 ms** (`interp` boots bionic + target `.so` + `init_array` + `JNI_OnLoad`) |
+| **State Reset & Pooling** | Manual region copies or full re-instantiation (ms–100ms) | **O(dirty-page) `Snapshot`/`Restore` (`~0.62 µs` on `interp`, `~65 µs` native C++ on `dynarmic`)** + built-in `emulator.Pool` |
+| **Build Ergonomics** | Cross-platform native JNI `.so`/`.dll` packaging | **`CGO_ENABLED=0` builds anywhere**; optional static `dynarmic` JIT single binary |
+| **Instruction Tracing** | Per-instruction callbacks cross JNI boundary | `interp` code hooks are pure-Go calls with zero FFI overhead + built-in disasm |
+| **Deterministic Replay** | Manual per-function clock/PRNG hooks | Built-in `Config.Epoch` + `Config.RandSeed` (ChaCha8 stream) |
 
-> `HookAddr` / `HookRange` / `HookMemRead` / `HookMemWrite`, the full instruction trace and the console debugger all need per-instruction hooks, which `interp` and Unicorn provide and dynarmic does not (it is a block JIT). `Replace` goes through an svc trampoline and works on all three.
+---
 
-## Quick start
+## Architecture & Virtual Memory Layout
+
+```mermaid
+flowchart TD
+    App["Go Application / CLI / HTTP & gRPC Services"] --> Pool["emulator.Pool / Snapshot & Restore (O(dirty-page) ~0.62 µs)"]
+    Pool --> Emu["emulator.Emulator"]
+
+    subgraph Host["Go Host Runtime (Zero External Module Dependencies)"]
+        Emu --> Loader["internal/loader<br/>AArch64 ELF · Packed Relocs / RELR<br/>Sectionless PT_DYNAMIC Fallback · Recursive DT_NEEDED"]
+        Emu --> JNI["dvm + jni_dispatch<br/>Full ~232-Slot JNIEnv / JavaVM<br/>DEX & Multi-DEX APK Metadata · Java_* Mangling"]
+        Emu --> HostFns["hostfns + scheduler<br/>dlopen / dlsym / dladdr / getauxval<br/>Cooperative pthread Fibers + Isolated TLS + futex"]
+        Emu --> Kernel["internal/kernel + vfs + memory<br/>65+ Linux Syscalls · File-Backed mmap<br/>Live /proc/self/maps · Properties & IOResolver"]
+        Emu --> Debug["Analysis & Debugging<br/>Built-in AArch64 Disasm · Replace/Unreplace<br/>Inline HookAddr/MemHook · TraceWith · GDB-like Debugger"]
+    end
+
+    subgraph Engines["Pluggable CPU Backends (internal/emu.Backend)"]
+        Interp["interp (Built-in · Pure Go)<br/>3-Level Page Table + 256-Entry R/W TLB + Decoded Page Cache<br/>ARMv8-A + NEON + AES/PMULL/SHA1/SHA256"]
+        Unicorn["unicorn (-tags unicorn)<br/>Runtime dlopen of libunicorn 2.x<br/>Dedicated C Thread on Windows for VEH"]
+        Dynarmic["dynarmic (-tags dynarmic)<br/>Statically Linked C++20 JIT (0BSD)<br/>Direct Page-Table Host Memory Access"]
+    end
+
+    Emu --> Engines
+```
+
+### Guest Virtual Address Space
+
+| Guest VA Range | Span / Growth | Permissions | Purpose |
+|---|---|---|---|
+| `0x12000000`+ | Upward (1 MiB guard gap) | Per `PT_LOAD` (`r-x`/`r--`/`rw-`) | `libc.so`, `libm.so`, `libdl.so`, auto-loaded `DT_NEEDED` libs, target `.so` |
+| `0x20000000`+ | `brk` upward | `rw-` | Linux `SYS_brk` heap (`[heap]`) |
+| `0x40000000`+ | `mmap` upward | Per allocation | Guest `mmap`, host `Malloc`/`WriteScratch`, JNI tables, fiber stacks & TLS |
+| `0x60000000` – `0x60100000` | 1 MiB | `rwx` | `SVC #0; RET` trampolines (unresolved imports, JNI slots, host overrides) |
+| `0xC0000000` – `0xC0800000` | 8 MiB (lazy zero pages) | `rw-` | Main thread stack (initial `SP = 0xC07FFE00`, 16-byte aligned, `[stack]`) |
+| `0xD0000000` – `0xD0010000` | 64 KiB | `rw-` | Main thread Bionic TLS (`TPIDR_EL0` slot table + `pthread_internal_t`) |
+| `0xFFFFFF00` | Sentinel VA | — | Return address (`LR`) sentinel for top-level `CallFunc` invocations |
+
+---
+
+## Feature Matrix
+
+### 1. Pure-Go AArch64 CPU, Crypto & Disassembler (`internal/arm64`)
+- **ARMv8-A ISA + AdvSIMD/NEON**: Full 64/32-bit integer ALU, bitfield, flags, exclusive monitor (`LDXR`/`STXR`), IEEE-754 architectural default-NaN floating point, and 128-bit NEON vector execution (including multi- and single-structure `LD1..LD4`, `LD1R..LD4R`, `ST1..ST4`, and widening indexed multiply-accumulate `SMLAL`/`UMLAL`/`SMLSL`/`UMLSL`/`SMULL`/`UMULL`).
+- **ARMv8 Cryptographic Extensions**: Hardware-equivalent `AESE`, `AESD`, `AESMC`, `AESIMC`, `PMULL`/`PMULL2` (8-bit and 64-bit `1Q` carryless polynomial multiply), `SHA1C`/`P`/`M`/`H`/`SU0`/`SU1`, and `SHA256H`/`H2`/`SU0`/`SU1` matching `ID_AA64ISAR0_EL1`.
+- **Zero-Dependency AArch64 Disassembler**: Built-in `arm64.Disasm(raw, pc)` and `e.Disasm(addr, count)` without Capstone or cgo.
+- **High-Speed Paged Memory & Free-Gap Arena Reuse**: 48-bit 3-level radix page table fronted by 256-entry R/W TLBs and a 64-entry code TLB; `opDecode` pre-filling and dedicated unhooked batch loops eliminate per-instruction nil/hook checks; all-zero writes elide physical page allocation; `mmap`/`munmap` reuses freed virtual address holes (`e.Free` + automatic JNI string/array scratch reclamation on `Release*`) and splits VMAs on partial `mprotect`.
+
+### 2. Hardened ELF Loader & Dynamic Linker (`internal/loader` & `hostfns.go`)
+- **Sectionless / Hardened ELF Support**: Automatic `PT_DYNAMIC` fallback when section headers are stripped (`e_shnum == 0`), supporting standard `RELA`/`REL`, Android SLEB128 packed relocations (`DT_ANDROID_RELA`/`REL`), and `DT_RELR`.
+- **Recursive `DT_NEEDED` Auto-Loading**: Resolves dependencies next to the target `.so` and from the bundled `sdk23/lib64` sysroot (`libc.so`, `libm.so`, `libdl.so`, `liblog.so`, `libz.so`, `libc++.so`, `libstdc++.so`, `libcrypto.so`, `libssl.so`), executing `DT_INIT` and `init_array` in topological dependency order.
+- **Host-Backed `libdl`, Native `liblog` (Logcat), `Strace` & `JNITrace`**: Full `dlopen`, `android_dlopen_ext`, `dlsym` (module handles, `RTLD_DEFAULT`, `RTLD_NEXT`), `dladdr` (populates LP64 `Dl_info`), `dlerror`, and `dlclose`; automatic interception of `__android_log_write` / `__android_log_buf_write` after real AArch64 `bionic vsnprintf` formatting (`Config.Logcat` / CLI `-logcat`), plus high-signal `Config.Strace` (`-strace`) and `Config.JNITrace` (`-jnitrace`).
+- **O(log N) Symbol Lookup**: Pre-sorted `.dynsym` + `.symtab` table for fast, deterministic `module!symbol+0xNN` resolution.
+
+### 3. Linux Syscalls, Android VFS & Cooperative Threads (`internal/kernel` & `vfs` & `scheduler.go`)
+- **65+ AArch64 Syscalls**: Anonymous & **file-backed `mmap`**, `munmap`, `mprotect`, `mremap`, `brk`, `openat` (including relative directory `dirfd`), `read`/`write`/`pread64`/`pwrite64`/`readv`/`writev`, `lseek`, `ftruncate`, `dup`/`dup3`/`fcntl`, `pipe2`, `eventfd2`, `epoll_*`, `ppoll`, `fstat`/`newfstatat`/`statx`/`statfs`/`fstatfs`, `readlinkat` (including `/proc/self/fd/<N>`), `getdents64`, `unlinkat`/`renameat2`, `uname`, `sysinfo`, `prctl`, `prlimit64`, `clock_gettime`, `getrandom`, `ptrace` (`-EPERM`), and more.
+- **Dynamic Android VFS**: Live `/proc/self/maps` generator, `/proc/self/{cmdline,comm,stat,status,auxv}`, `/proc/<pid>/*`, `/proc/{cpuinfo,meminfo,stat,version}`, `/system/build.prop`, `/dev/{null,zero,urandom,random,__properties__}`, `e.AddFile` in-memory file injection, and `Config.FileResolver` (`IOResolver`).
+- **Cooperative `pthread` Scheduler**: `pthread_create` spawns fibers with isolated 1 MiB stacks, isolated 16 KiB Bionic TLS blocks (`TPIDR_EL0` + `pthread_internal_t`), distinct `tid`s (`SYS_gettid`), and full `CPUContext` save/restore across `futex` (`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`WAKE_OP` with `*uaddr != val -> -EAGAIN` validation), `nanosleep`, `sched_yield`, and preemption slices.
+
+### 4. Full ~232-Slot JNI / DVM & Multi-DEX APK Loader (`dvm` & `jni_dispatch.go`)
+- **Complete Method & Field Dispatch**: All 10 return types (`Object`, `Boolean`, `Byte`, `Char`, `Short`, `Int`, `Long`, `Float`, `Double`, `Void`) across instance, nonvirtual, and static calls (`Direct`, `V`, `A`), returning `float`/`double` in `S0`/`D0` per AAPCS64, plus stateful instance & static field storage rewound on `Restore`.
+- **All 8 Primitive Array Types & Direct `ByteBuffer`**: `Boolean` through `Double` array creation, `Get/Release*ArrayElements` (with copy-back commit modes), `Get/Set*ArrayRegion`, `Get/ReleasePrimitiveArrayCritical`, `NewDirectByteBuffer` / `GetDirectBufferAddress` / `GetDirectBufferCapacity`, and reflection conversions.
+- **DEX & Multi-DEX `.apk` Metadata**: `Config.DexPath` / `e.LoadDex` accepts either a `classes.dex` or an `.apk`/`.zip` archive (loading every `classes*.dex`), populating class hierarchies, **implemented interfaces**, method descriptors, and `ACC_STATIC` flags.
+- **Reverse JNI & `>8` Args Stack Spill**: `CallNativeStatic` / `CallNativeInstance` resolves both `RegisterNatives` bindings and exported `Java_<pkg>_<cls>_<method>` symbols; `CallFunc` supports arbitrary argument counts via automatic 16-byte-aligned AAPCS64 stack spilling.
+
+---
+
+## Quick Start & CLI Suite
 
 ### Prerequisites
+- **Go 1.24+** — nothing else is required for pure-Go builds and execution.
 
-- Go 1.24+ — that is the whole list for a pure-Go build.
-
-For the Unicorn or dynarmic engines, additionally:
-
-- [zig](https://ziglang.org/download/) on `PATH`, used as the C/C++ cross-compiler for cgo (no gcc or MSVC needed).
-- Unicorn: the build script vendors it via `pip install unicorn` automatically.
-- dynarmic: run `./build-dynarmic.sh` once to vendor and statically build it. See [BUILD.md](BUILD.md).
-
-### Build & run the example
-
-Pure Go, nothing to install:
+### Running `.so` Libraries from the Command Line (`cmd/gonidbg`)
 
 ```bash
-go run ./cmd/gonidbg examples/native/native.so add 2 3   # add([2 3]) = 5
-go run ./cmd/gonidbg examples/native/native.so fib 20    # fib([20]) = 6765
+# 1. Call an exported function directly (pure-Go interp engine, zero setup)
+go run ./cmd/gonidbg examples/native/native.so add 2 3
+# engine=interp  loaded=examples/native/native.so  (boot 3.6ms)
+# add([2 3]) = 5  (0x5)
+
+# 2. Inspect loaded modules, RegisterNatives JNI methods (with module+offset), and stub hits
+go run ./cmd/gonidbg -info examples/native/native.so
+
+# 3. Pass typed arguments: str:<text>, hex:<bytes>, buf:<outSize>, jnienv, javavm
+go run ./cmd/gonidbg examples/native/native.so slen "str:hello, gonidbg"
+go run ./cmd/gonidbg examples/native/native.so sum_into buf:4 20 22
+go run ./cmd/gonidbg examples/native/native.so jni_probe jnienv
+
+# 4. Call a non-exported function by offset (+0xoff or mod+0xoff) and disassemble 8 insns
+go run ./cmd/gonidbg -disasm 8 examples/native/native.so +0x105dc 10
+
+# 5. Record a Tenet-style execution trace with AArch64 mnemonics and register deltas
+go run ./cmd/gonidbg -trace fib.trace -trace-disasm examples/native/native.so fib 8
+
+# 6. Drop into the interactive console debugger at the target entry point
+go run ./cmd/gonidbg -debug examples/native/native.so add 2 3
+
+# 7. Benchmark cold boot, snapshot capture, and warm Restore+Call throughput
+go run ./cmd/gonidbg -bench 10000 examples/native/native.so add 2 3
+
+# 8. High-signal diagnostics: syscall tracer (-strace), JNI tracer (-jnitrace), and Android Logcat (-logcat)
+go run ./cmd/gonidbg -strace -jnitrace examples/native/native.so jni_probe jnienv
+go run ./cmd/gonidbg -logcat assets/android/sdk23/lib64/liblog.so __android_log_print 4 "str:MyTag" "str:val=%d" 42
 ```
 
-To include the Unicorn or dynarmic engines, use the build scripts (cgo
-environment in [BUILD.md](BUILD.md)):
+### Static ELF Triage (`elfscan` & `loadplan`)
 
 ```bash
-# Windows (PowerShell)
-powershell -ExecutionPolicy Bypass -File .\build.ps1            # -> bin\gonidbg.exe (unicorn)
-.\bin\gonidbg.exe examples\native\native.so add 2 3
-
-# Linux / macOS / git-bash
-./build.sh
-./bin/gonidbg examples/native/native.so fib 20
+go run ./cmd/elfscan -exports examples/native/native.so   # Categorized imports, weak syms, exports, stripped-SH detection
+go run ./cmd/loadplan examples/native/native.so           # PT_LOAD segment plan & relocation histogram
 ```
 
-Full demo (loads the bundled `native.so`, calls exports, an imported `strlen`, a pointer-out function, and a Go `Replace` hook):
+---
 
-```bash
-go run ./examples/run        # add -tags unicorn / -tags dynarmic to switch engine
-# engine: interp
-# add(2, 3)      = 5
-# fib(20)        = 6765
-# slen(...)      = 14
-# sum_into -> *out = 42
-# add(2, 3) after Replace = 23  (Go hook: a*10+b)
-```
+## Go Library Cookbook
 
-## Library usage
+### 1. Calling Exports, Offsets, and JNI Methods
 
 ```go
-import "github.com/sisi0318/gonidbg/emulator"
-
 e, err := emulator.New(emulator.Config{
-    SOPath:    "libfoo.so",        // loaded + init_array + JNI_OnLoad at boot
-    AssetRoot: emulator.Locate("assets"),
-    Engine:    "",                 // "interp" | "unicorn" | "dynarmic" | "" = auto
+	SOPath:      "libtarget.so", // Auto-locates assets/, loads DT_NEEDED, runs init_array & JNI_OnLoad
+	DexPath:     "app.apk",      // Optional: load multi-DEX APK or classes.dex metadata
+	ProcessName: "com.example.app",
 })
-if err != nil { panic(err) }
+if err != nil {
+	log.Fatal(err)
+}
 defer e.Close()
 
-// Call an export by name (up to 8 integer/pointer args, returns X0).
-r, _ := e.CallSymbol("add", 2, 3)
+// 1) Call by exported symbol (supports >8 args via automatic AAPCS64 stack spill)
+ret, err := e.CallSymbol("compute_hash", ptr, uint64(len(data)), 1, 2, 3, 4, 5, 6, 7, 8)
 
-// Call a non-exported entry by module offset (unidbg's callFunction(offset)).
-r, _ = e.CallOffset(nil /*main module*/, 0x1234, argPtr)
+// 2) Call a non-exported function by module offset (nil = MainModule)
+ret, err = e.CallOffset(nil, 0x24A80, e.JNIEnv(), arg1)
 
-// Exchange memory.
-p := e.WriteCStringAlloc("hello")
-n, _ := e.CallSymbol("strlen_wrapper", p)
-out := e.Malloc(4); _, _ = e.CallSymbol("sum_into", out, 20, 22)
-v, _ := e.ReadU32(out)
-
-// Replace a native function with Go (hook).
-e.ReplaceSymbol("add", func(h *emulator.Hook) uint64 { return h.Arg(0) + h.Arg(1) })
-```
-
-### Modeling the Java side (JNI)
-
-Native libraries call back into Java via JNI. Implement `dvm.Jni` (or embed `dvm.AbstractJni` and override the few methods your library uses), then pass it in `Config.JNI`:
-
-```go
-type MyJni struct{ dvm.AbstractJni }
-
-func (MyJni) CallStaticObjectMethodV(vm *dvm.VM, cls *dvm.Class, sig string, va *dvm.VaList) *dvm.Object {
-    if sig == "com/example/App->token()Ljava/lang/String;" {
-        return &dvm.Object{Class: vm.ResolveClass("java/lang/String"), Value: "secret"}
-    }
-    return nil
+// 3) Inspect all methods registered during JNI_OnLoad via RegisterNatives
+for _, nm := range e.RegisteredNatives() {
+	fmt.Printf("%s.%s%s -> %s+0x%x\n", nm.Class, nm.Name, nm.Sig, nm.Module, nm.Offset)
 }
 
-e, _ := emulator.New(emulator.Config{SOPath: "libfoo.so", JNI: MyJni{}})
+// 4) Invoke a JNI native method (resolves RegisterNatives OR exported Java_com_... symbols)
+h, err := e.CallNativeStatic(
+	"com/example/Security",
+	"sign",
+	"(Ljava/lang/String;[B)[B",
+	emulator.ArgString("/api/v1/feed"),
+	emulator.ArgBytes([]byte("request-body")),
+)
+if err == nil {
+	sigBytes := e.NativeObject(h).Value.([]byte)
+	fmt.Printf("signature = %x\n", sigBytes)
+}
 ```
 
-This is how unidbg's `AbstractJni` works: the guest's `RegisterNatives`/`GetMethodID`/`Call*Method` route to your switch on the `"class->method(sig)"` string.
+### 2. Modeling Java (JNI Handlers & DEX / APK Metadata)
 
-## CPU engines
+Embed `dvm.AbstractJni` and override only the callbacks your target library invokes:
 
-| engine | build tag | linkage | speed (warm) | license |
-|---|---|---|---|---|
-| **interp** (pure Go) | none, always available | **no dependency** (pure Go, no cgo) | ~9.6 ms/call | Apache-2.0 |
-| **Unicorn2** | `-tags unicorn` | runtime `dlopen` of libunicorn | ~13 ms/call | GPLv2 |
-| **dynarmic** | `-tags dynarmic` | **static** (C++ via zig) | ~2.1 ms/call | 0BSD |
+```go
+type AppJni struct {
+	dvm.AbstractJni
+}
 
-- Build several into one binary (`-tags "unicorn dynarmic"`) and pick at runtime: `gonidbg -engine interp …` or `GONIDBG_ENGINE=interp`. With no tags you get `interp` alone, and it is the default; with Unicorn present, Unicorn wins.
-- **If you want dynarmic's speed without building it**: [Releases](https://github.com/sisi0318/gonidbg/releases) carries prebuilt binaries with dynarmic statically linked (Linux x86-64, musl, fully static — one ~7 MB file, no libc and no `.so` alongside). dynarmic is 0BSD, so shipping it statically carries no copyleft obligation. To roll your own: `ZIG_TARGET=x86_64-linux-musl ./build-dynarmic.sh` then `PORTABLE=1 ./build.sh`.
-- The speeds above are all three engines measured on one machine: a single sign call on a real production obfuscated `.so`, ~2.9M instructions, reusing the emulator. The interpreter also starts an order of magnitude faster (~9 ms vs ~120 ms) with no JIT warm-up and no shared library to load, and because its per-instruction hooks are ordinary Go calls rather than cgo round-trips, a full instruction trace is an order of magnitude faster than Unicorn's.
-- Why the interpreter cannot catch dynarmic, and what catching it would cost, is measured in [internal/arm64/PERF.md](internal/arm64/PERF.md); the benchmarks are `go test -run X -bench . ./internal/arm64`.
-- The pure-Go engine also drops two cgo headaches: no dedicated engine thread on Windows, and writing to a code page invalidates its decoded instructions automatically (self-modifying code needs no explicit cache flush).
-- Licensing note: Unicorn is GPLv2, and statically linking it would make the combined binary GPLv2, so gonidbg keeps it behind a runtime `dlopen` boundary. dynarmic is 0BSD (permissive), so the static build has no copyleft entanglement. The pure-Go `interp` is this repository's own code (Apache-2.0), with none either. See [BUILD.md](BUILD.md) for building dynarmic.
+func (AppJni) CallStaticObjectMethodV(vm *dvm.VM, cls *dvm.Class, sig string, va *dvm.VaList) *dvm.Object {
+	switch sig {
+	case "com/example/App->getDeviceId()Ljava/lang/String;":
+		return vm.NewObject(vm.ResolveClass("java/lang/String"), "device-001")
+	case "com/example/App->encrypt([B)[B":
+		in := va.GetByteArrayArg(0)
+		return vm.NewObject(vm.ResolveClass("[B"), append([]byte("enc:"), in...))
+	}
+	return nil
+}
 
-### How correctness is established
-
-The real risk in writing your own CPU is being quietly wrong, so `interp` is calibrated against Unicorn:
-
-- Differential test: take a random instruction encoding, execute exactly one instruction on both engines from the same random starting state, then compare every general-purpose register, all 32 vector registers and the memory touched (`internal/emu/diff_test.go`; over 3M sampled instructions agree exactly so far).
-- Real workload: the 8 signature headers from that production `.so` match Unicorn byte for byte, and a census confirms the decoder covers every one of the 51M instructions it executes (39,891 distinct encodings) — the differential test can only prove that the instructions it *accepts* are right, so a missing one has to be caught this way.
-
-## How it works
-
-`emulator.New` mirrors unidbg's `Emulator` setup:
-
-1. Address space: reserve the guest stack, TLS (`TPIDR_EL0` plus a `pthread_internal_t`), and an SVC-trampoline region, then pick the CPU backend.
-2. Load and link: first the real bionic `libc/libm/libdl`, then your `.so`, parsing the ELF, mapping segments, applying relocations, and resolving symbols across modules. Unresolved imports get an `svc` trampoline that traps to Go.
-3. Initialize: run `DT_INIT` and `init_array`, plus `JNI_OnLoad` (if the library exports it) with a synthesized `JavaVM`.
-4. Call: `CallSymbol`/`CallOffset` put the args in `X0..X7`, set `LR` to a sentinel, and run until return. An SVC trap is dispatched to the syscall layer (`internal/kernel`), the JNI layer, or a Go-implemented libc or replaced function.
-
-Guest memory and registers are exchanged through the `Backend` interface, which all three engines implement. The pure-Go `interp` keeps the guest address space in a three-level page table (fronted by small direct-mapped TLBs) and decodes each executable page into an array of instructions the first time it runs, so its hot loop is a cache lookup plus an indirect call. The dynarmic backend serves guest memory through a direct page table, so the JIT'd code reads and writes host memory directly and only SVC traps cross back into Go.
-
-### Layout
-
+func (AppJni) CallStaticDoubleMethodV(vm *dvm.VM, cls *dvm.Class, sig string, va *dvm.VaList) float64 {
+	if sig == "com/example/Sensor->batteryLevel()D" {
+		return 0.95 // Automatically returned to guest AArch64 code in register D0
+	}
+	return 0
+}
 ```
+
+### 3. Sub-Microsecond Snapshots & Concurrent Worker Pools
+
+Obfuscated `.so` libraries mutate `.data`/`.bss` globals, heap state, and JNI handles across calls. `emulator.Pool` pre-boots N workers, snapshots each after initialization, and rewinds dirty pages in microseconds before every leased request:
+
+```go
+pool, err := emulator.NewPool(8, emulator.Config{
+	SOPath:  "libsecurity.so",
+	DexPath: "base.apk",
+	JNI:     AppJni{},
+}, func(e *emulator.Emulator) error {
+	e.SetProperty("ro.build.version.sdk", "23")
+	_, err := e.RunThreads()
+	return err
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer pool.Close()
+
+// Safe for concurrent calls across HTTP/gRPC goroutines with zero cross-call state drift:
+err = pool.Do(ctx, func(e *emulator.Emulator) error {
+	h, err := e.CallNativeStatic("com/example/Security", "sign", "(Ljava/lang/String;)Ljava/lang/String;",
+		emulator.ArgString(urlPath))
+	if err != nil {
+		return err
+	}
+	fmt.Println("sign:", e.NativeObject(h).Value.(string))
+	return nil
+})
+```
+
+### 4. Function Replacement, Inline Hooks, VFS & Properties
+
+```go
+// 1) Entry replacement & restoration (works on interp, unicorn, and dynarmic, including host dlopen)
+_ = e.ReplaceSymbol("dlopen", func(h *emulator.Hook) uint64 {
+	name, _ := h.Emu().ReadCStr(h.Arg(0))
+	fmt.Println("[hook] dlopen:", name)
+	return 0
+})
+_ = e.UnreplaceSymbol("dlopen")
+
+// 2) Per-instruction inline hook (interp & unicorn): inspect X0..X30, rewrite args, or short-circuit
+rm, _ := e.HookAddr(e.MainModule().Base+0x18F0, func(h *emulator.Hook) {
+	if h.Reg(8) == 0xdead {
+		h.Return(1) // Sets X0=1 and PC=LR immediately
+	}
+})
+defer rm()
+
+// 3) Inject VFS files and Android system properties dynamically
+e.AddFile("/data/data/com.example.app/files/license.dat", licenseBytes)
+e.SetProperty("ro.product.model", "Pixel 6")
+```
+
+### 5. Built-in Disassembler, Tenet-Style Tracing & Console Debugger
+
+```go
+// 1) Built-in pure-Go AArch64 disassembler
+insns, _ := e.Disasm(e.MainModule().Base+0x105dc, 12)
+for _, in := range insns {
+	fmt.Println(in) // 0x124565dc (native.so!fib+0x0): f100041f  cmp x0, #0x1
+}
+
+// 2) Concurrency-safe per-instance instruction tracer
+stop, _ := e.TraceWith(traceFile, emulator.TraceConfig{
+	Disasm:   true,
+	MaxInsns: 100000,
+})
+_, _ = e.CallSymbol("fib", 10)
+stop()
+```
+
+Interactive Debugger (`e.NewDebugger()` or CLI `-debug`) commands:
+- **Execution**: `c` (continue), `s [N]` (single-step), `n` (step over `BL`/`BLR`), `fin` (step out to `LR`), `q` (quit)
+- **Code & Frames**: `u [ADDR] [N]` (disassemble at hex, symbol, `+0xoff`, `mod+0xoff`, or `$pc`), `bt` (`FP`/`LR` stack backtrace)
+- **Registers**: `r` (`X0..X30`, `SP`, `LR`, `PC`, decoded `[N Z C V]` flags), `v` (`V0..V31` 128-bit SIMD vectors), `set REG VAL`
+- **Memory & Maps**: `x ADDR [LEN]` (hex + ASCII dump), `str ADDR` (C string), `w ADDR HEXBYTES` (live memory/code patch + icache flush), `maps` (`/proc/self/maps`)
+
+---
+
+## CPU Engines & Benchmarks
+
+| Engine | Build Tag | Linkage | Cold Boot | 2.9M-Insn Production `.so` Sign | Hooks / Debugger / Snapshot Restore | License |
+|---|---|---|---|---|---|---|
+| **interp** (pure Go) | None (always built in) | **Zero dependencies** | **~3.5 ms** | ~9.6 ms / call | Full support (**Dirty-page Restore ~0.62 µs**) | Apache-2.0 |
+| **Unicorn2** | `-tags unicorn` | Runtime `dlopen` of `libunicorn` | ~120 ms | ~13.0 ms / call | Full hooks, debugger & single-hop `FastCall` | GPLv2 |
+| **dynarmic** | `-tags dynarmic` | **Static** (C++20 JIT) | ~35 ms | **~2.1 ms / call** | `Replace` entry hooks (**Native C++ Restore ~65 µs**) | 0BSD |
+
+### Microbenchmarks (Intel Core Ultra 9 275HX, Go 1.24, Windows amd64)
+
+```text
+BenchmarkSnapshotRestore-24          1000000       617.3 ns/op     696 B/op      11 allocs/op   (interp)
+BenchmarkEngineSnapshotRestore-24       8995     65791.0 ns/op                                  (dynarmic C++ snap)
+BenchmarkPoolDo-24                    517423      1125.0 ns/op     720 B/op      12 allocs/op   (interp 4-worker pool)
+BenchmarkBranch-24                 263089929         2.14 ns/op      0 B/op       0 allocs/op
+BenchmarkIntALU-24                 247681290         2.40 ns/op      0 B/op       0 allocs/op
+BenchmarkMixed-24                  228531120         3.04 ns/op      0 B/op       0 allocs/op
+BenchmarkLoadStore-24              189991320         3.21 ns/op      0 B/op       0 allocs/op
+```
+
+### How Interpreter Correctness Is Verified
+1. **3M+ Instruction-by-Instruction Differential Fuzzing (`TestDiffUnicorn`)**: Feeds identical randomized register, SIMD vector, and memory states into both `interp` and Unicorn for single random AArch64 encodings and compares all 31 GP registers, `SP`/`PC`/`NZCV`, all 32 128-bit `V0..V31` registers, and touched memory (**0 mismatches across >3,000,000 instructions**).
+2. **Bit-Exact Bionic `libm` Sweep (`TestLibmAgainstUnicorn`)**: Runs 2,116 transcendental math test vectors through real AOSP `libm.so` on both `interp` and Unicorn (**0 bit differences**).
+3. **Production Obfuscated Workload Parity**: Produces byte-identical signature headers across all 3 engines on a commercial VM-obfuscated `.so` (~2.9M dynamic instructions / 39,891 unique encodings; see [PERF.md](internal/arm64/PERF.md)).
+
+---
+
+## unidbg → gonidbg Migration Cheatsheet
+
+| `unidbg` (Java) | `gonidbg` (Go) |
+|---|---|
+| `AndroidEmulatorBuilder.for64Bit().setProcessName(...).build()` | `emulator.New(emulator.Config{ProcessName: "..."})` |
+| `vm.loadLibrary(new File("libfoo.so"), true)` | `e.LoadLibrary("libfoo.so")` or `Config{SOPath: "libfoo.so"}` |
+| `vm.setJni(new AbstractJni() { ... })` | `Config{JNI: MyJni{}}` (embed `dvm.AbstractJni`) |
+| `DalvikModule.callJNI_OnLoad(emulator)` | Automatic in `LoadLibrary` / `New` (per-module `DT_INIT`, `init_array`, `JNI_OnLoad`) |
+| `module.callFunction(emulator, "sym", args...)` | `e.CallSymbol("sym", args...)` (`>8` args spill automatically) |
+| `module.callFunction(emulator, 0x1234, args...)` | `e.CallOffset(mod /*or nil*/, 0x1234, args...)` |
+| `DvmClass.callStaticJniMethodObject(emu, "sign(Ljava/lang/String;)[B", ...)` | `e.CallNativeStatic("pkg/Cls", "sign", "(Ljava/lang/String;)[B", emulator.ArgString(...))` |
+| `DvmObject.callJniMethod(emu, "run(I)I", 42)` | `e.CallNativeInstance(ref, "pkg/Cls", "run", "(I)I", emulator.ArgInt(42))` |
+| `vm.addFilterFoundClass(...)` | `e.SetFoundClassFilter([]string{"..."})` |
+| APK / DEX class metadata loading | `Config{DexPath: "app.apk"}` or `e.LoadDex("classes.dex")` |
+| `IOResolver` file redirection | `e.AddFile("/guest/path", bytes)` or `Config{FileResolver: fn}` |
+| `SystemPropertyHook` | `e.SetProperty("ro.build...", "...")`, `Config.Properties`, or `Config.PropertyProvider` |
+| `HookZz.replace` / `Dobby.replace` | `e.Replace(addr, fn)` / `e.ReplaceSymbol(name, fn)` (reversible via `Unreplace`) |
+| `HookZz.wrap` / inline instruction hook | `e.HookAddr(addr, fn)` / `e.HookSymbol(name, fn)` / `e.HookRange(...)` |
+| `emulator.traceRead` / `traceWrite` | `e.HookMemRead(lo, hi, fn)` / `e.HookMemWrite(lo, hi, fn)` |
+| `emulator.traceCode` | `e.Trace(lo, hi)` or `e.TraceWith(w, emulator.TraceConfig{Disasm: true})` |
+| `emulator.attach()` console debugger | `dbg, _ := e.NewDebugger(); dbg.BreakSymbol("...")` or CLI `-debug` |
+| Context save/restore & worker pool | `e.Snapshot()` + `e.Restore(snap)`, or `emulator.NewPool(size, cfg, initFn)` |
+
+---
+
+## Repository Layout
+
+```text
 gonidbg/
-├── emulator/     public API: New, LoadLibrary, CallSymbol/CallOffset, Replace, memory helpers
-├── dvm/          public: fake Dalvik VM — VM, Object, Class, Jni, AbstractJni, VaList
+├── emulator/              Public API: Emulator, Config, Pool, Snapshot, Hook, Disasm, Debugger, TraceWith
+├── dvm/                   Public Dalvik/ART model: VM, Class, Object, Jni, AbstractJni, VaList, DEX/APK loader
 ├── internal/
-│   ├── arm64/    pure-Go AArch64 interpreter (CPU + paged memory, no cgo)
-│   ├── emu/      CPU backend interface + registry; interp (pure Go), unicorn (cgo), dynarmic (cgo/C++)
-│   ├── loader/   ELF parsing + dynamic linker
-│   ├── kernel/   AArch64 Linux syscall subset
-│   ├── memory/   guest address-space allocator
-│   └── vfs/      guest virtual filesystem (/system/lib64, /proc/self, properties, tzdata)
+│   ├── arm64/             Zero-dependency pure-Go AArch64 CPU, ARMv8 Crypto, disassembler & 3-level paged memory
+│   ├── emu/               CPU Backend interface & registry: interp (pure Go), unicorn (cgo), dynarmic (cgo/C++20 JIT)
+│   ├── loader/            AArch64 ELF parser (packed relocs / RELR / sectionless PT_DYNAMIC) & dynamic linker
+│   ├── kernel/            65+ Linux/AArch64 syscalls, fd table, pipes, file-backed mmap & deterministic clock/PRNG
+│   ├── memory/            Page-granular guest virtual address allocator (mmap / munmap / mprotect)
+│   └── vfs/               Android virtual filesystem (live /proc/self/maps, sysroot mapping, AddFile & FileResolver)
 ├── cmd/
-│   ├── gonidbg/  CLI: load a .so and call a symbol
-│   ├── elfscan/  analyze a .so (imports/exports/init)
-│   ├── loadplan/ relocation histogram / link complexity
-│   ├── bsmoke/   engine self-test
-│   └── ucthread/ minimal engine self-test
-├── examples/native/  a tiny AArch64 .so (source + prebuilt) used by the example + test
-└── assets/android/sdk23/  bundled AOSP bionic sysroot (see NOTICE)
+│   ├── gonidbg/           All-in-one CLI: runner, JNI inspector (-info), disasm, tracer, debugger & benchmarker
+│   ├── elfscan/           Static ELF import classifier, weak-sym & stripped-section-header analyzer
+│   ├── loadplan/          ELF segment load plan & relocation histogram printer
+│   ├── bsmoke/            CPU backend interrupt, mmap & context self-test
+│   └── ucthread/          Minimal Windows Unicorn dedicated-thread self-test
+├── examples/
+│   ├── native/            Self-contained AArch64 test/demo shared library (C source + prebuilt native.so)
+│   ├── run/               End-to-end API walkthrough
+│   └── douyin/            Reference architecture for a commercial obfuscated .so (bring your own .so)
+└── assets/android/sdk23/  Bundled AOSP Android 6.0 (API 23) arm64 bionic sysroot (libc/libm/libdl/libz/libc++/libcrypto)
 ```
 
-## Compared to unidbg
+---
 
-Implemented: AArch64 ELF load and dynamic linking, real bionic reuse, a built-in pure-Go AArch64 interpreter (no dependencies) plus selectable Unicorn/dynarmic backends, a Linux syscall subset (including uname/sysinfo/getdents64/readlinkat/statx/prlimit64/sched_getaffinity), JNI/JavaVM with a Go handler (strings, byte and object arrays, exceptions, more Call variants), call by symbol or offset, function `Replace` plus inline hooks (`HookAddr`), a console debugger (breakpoints/step/registers/memory), loading real class/method/field metadata from a classes.dex, memory helpers, and instruction trace.
+## Building & Testing
 
-Not yet (roadmap, and PRs are welcome):
-
-- ARM32; only AArch64 for now.
-- JNI and syscalls are still subsets: they cover common usage, not all ~232 JNI slots or the full syscall table.
-- DEX is metadata-only. It parses classes/methods/fields (signatures, superclasses) so FindClass/GetMethodID/GetFieldID resolve, but it does not execute DEX bytecode (no JVM); model Java-side behavior with a `dvm.Jni` handler.
-- Inline hooks and the console debugger need per-instruction hooks, which `interp` and Unicorn both provide and dynarmic does not (it is a block JIT).
-- The pure-Go interpreter targets the same CPU Unicorn models: no FEAT_FP16 (half-precision arithmetic), no FEAT_LSE (CAS/SWP/LDADD), no pointer authentication and no SVE. Those raise a clear "unimplemented instruction" error rather than computing something wrong.
-- Truly concurrent threads (there is now a single-core cooperative scheduler — `pthread_create` makes a fiber, the scheduler time-slices and saves/restores CPU context at futex/sleep — but not real concurrency), signals, and iOS / Mach-O.
-
-## Building from source / engines
-
-See [BUILD.md](BUILD.md) for the full toolchain (zig as the C/C++ compiler), the pure-Go and engine layers, the static dynarmic build (`build-dynarmic.sh`), and the Windows/Linux notes.
+See **[BUILD.md](BUILD.md)** for full external-engine build instructions (`zig` as a zero-setup C/C++ cross-compiler, Windows VEH thread-pump details, static `dynarmic` builds, and fully static Linux `musl` release binaries).
 
 ```bash
-# Pure Go: builds and tests anywhere, and this is already a working emulator
-# (the interp engine):
+# Pure Go (zero external dependencies — builds and passes end-to-end anywhere):
 CGO_ENABLED=0 go build ./...
+CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test ./...
-CGO_ENABLED=0 go run ./cmd/gonidbg examples/native/native.so add 2 3   # -> 5
+CGO_ENABLED=0 go test -bench=. -benchmem ./emulator ./internal/arm64
 
-# External-engine integration tests (load the bundled native.so and run it):
+# External CPU backends (after configuring cgo env per BUILD.md or sourcing ./env.ps1):
 go test -tags unicorn  ./emulator
 go test -tags dynarmic ./emulator
 
-# Pure-Go engine vs Unicorn, one instruction at a time (20k by default):
-go test -tags unicorn -run TestDiffUnicorn ./internal/emu
-GONIDBG_DIFF_N=1000000 GONIDBG_DIFF_SEED=7 go test -tags unicorn -timeout 2h -run TestDiffUnicorn ./internal/emu
+# Instruction-by-instruction differential fuzzing (interp vs Unicorn):
+GONIDBG_DIFF_N=100000 go test -tags unicorn -run TestDiffUnicorn ./internal/emu
 ```
 
-## Credits & license
+> **Prebuilt Static Binaries**: Download the single-file Linux x86-64 `musl` static binary with **dynarmic** + **interp** compiled in directly from [Releases](https://github.com/sisi0318/gonidbg/releases) (~7 MB, zero runtime `.so` or libc dependencies).
 
-gonidbg builds on:
+---
 
-- [unidbg](https://github.com/zhkl0228/unidbg) (Apache-2.0): the project this reimplements.
-- [Unicorn Engine](https://github.com/unicorn-engine/unicorn) (GPLv2): an optional CPU backend, loaded at runtime, and the reference the pure-Go interpreter is validated against.
-- [dynarmic](https://github.com/lioncash/dynarmic) (0BSD): the optional JIT CPU backend.
-- AOSP bionic (Apache-2.0) and others: the bundled sysroot under `assets/`. See [NOTICE](NOTICE).
+## Credits, License & Disclaimer
 
-gonidbg's own code is licensed under Apache-2.0 (see [LICENSE](LICENSE)). The engine licenses differ, as noted above: the Unicorn backend is loaded dynamically to keep its GPLv2 at a library boundary, while the dynarmic backend is permissive.
+### Credits & License
+- **[unidbg](https://github.com/zhkl0228/unidbg)** (Apache-2.0): pioneered offline Android/iOS native library emulation and inspired this project.
+- **[Unicorn Engine](https://github.com/unicorn-engine/unicorn)** (GPLv2): optional dynamically loaded CPU backend and differential verification reference.
+- **[dynarmic](https://github.com/lioncash/dynarmic)** (0BSD): optional statically linked ARM64 C++20 JIT backend.
+- **AOSP Bionic & Sysroot Libraries** (Apache-2.0 / BSD): bundled under `assets/android/sdk23/`; see [NOTICE](NOTICE).
 
-## Disclaimer
+`gonidbg`'s own source code is licensed under **Apache-2.0** (see [LICENSE](LICENSE)). The Unicorn backend is loaded dynamically at runtime (`dlopen`/`LoadLibrary`) to respect GPLv2 library boundaries, while both the pure-Go `interp` backend and the statically linked `dynarmic` (0BSD) backend carry zero copyleft obligations.
 
-gonidbg is a research and education tool for analyzing native libraries you are authorized to study. The repo contains no third-party application code or proprietary binaries, only a generic emulation framework and a tiny example library built from the source in this repo. Use it responsibly and in compliance with applicable law and the terms of any software you analyze.
+### Disclaimer
+`gonidbg` is a generic emulation framework intended for security research, reverse-engineering education, and compatibility testing of native libraries you are authorized to analyze. This repository contains no proprietary third-party code or binaries—only the emulation runtime and a tiny test library compiled from source in `examples/native/`. Use responsibly and in compliance with applicable laws.

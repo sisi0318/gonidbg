@@ -6,27 +6,18 @@ import (
 	"github.com/sisi0318/gonidbg/internal/emu"
 )
 
-// This file is gonidbg's cooperative thread scheduler — the green-thread runtime
-// that lets the guest's pthread_create'd threads actually run. We can't run
-// guest threads concurrently (one CPU engine, no nested Start), so instead each
-// thread is a fiber with its own stack and a saved CPU context; the scheduler
-// runs them in interleaved slices, switching at yield points (futex wait,
-// nanosleep) or when a slice's instruction budget is spent, and resumes them
-// later from their saved context. This is what lets a daemon thread (a detection
-// watchdog, the token fetcher) make real progress instead of being cut off.
-//
-// The "main" thread (a top-level CallFunc from Go) is not a fiber; the scheduler
-// runs between main calls (via RunThreads) and snapshots/restores the main CPU
-// state around the fiber slices so the main thread's stack/registers survive.
+// Cooperative thread scheduler: each pthread_create'd guest thread becomes a
+// fiber with its own guest stack, isolated bionic TLS block (TPIDR_EL0 +
+// pthread_internal_t), distinct kernel tid, and saved CPUContext.
 
 const (
 	fiberStackSize = 0x100000 // 1 MiB guest stack per fiber
+	fiberTLSSize   = 0x004000 // 16 KiB isolated TLS + pthread_internal_t per fiber
 	fiberSliceCap  = 20000    // serviced syscalls per slice before preemption
 	fiberMaxSlices = 80       // cap total slices per fiber (bounds daemon loops)
 	schedMaxRounds = 100000   // safety bound on scheduler rounds
 )
 
-// fiberState tracks where a fiber is in its lifecycle.
 type fiberState int
 
 const (
@@ -37,7 +28,6 @@ const (
 	fsDone                       // returned
 )
 
-// yield reasons set by the interrupt handler when a fiber slice stops.
 const (
 	yieldNone = iota
 	yieldPreempt
@@ -45,21 +35,28 @@ const (
 	yieldSleep
 )
 
-// AArch64 syscall numbers the scheduler intercepts to drive switching.
+// AArch64 syscall numbers & futex operations intercepted by the scheduler.
 const (
 	sysNRfutex          = 98
 	sysNRnanosleep      = 101
 	sysNRclockNanosleep = 115
-	futexOpWait         = 0
-	futexOpWake         = 1
+	sysNRschedYield     = 124
+
+	futexOpWait       = 0
+	futexOpWake       = 1
+	futexOpWakeOp     = 5
+	futexOpWaitBitset = 9
+	futexOpWakeBitset = 10
 )
 
 // fiber is one guest thread spawned via pthread_create.
 type fiber struct {
 	id       int
+	tid      int
 	routine  uint64         // start_routine
 	arg      uint64         // its argument
 	sp       uint64         // dedicated stack top
+	tls      uint64         // dedicated bionic TLS block
 	started  bool           // false until first run
 	ctx      emu.CPUContext // saved full CPU context while suspended
 	state    fiberState
@@ -69,15 +66,25 @@ type fiber struct {
 }
 
 // newFiber registers a pthread_create'd start routine as a runnable fiber with
-// its own stack. It runs on the next RunThreads.
+// its own stack and isolated bionic TLS block. It runs on the next RunThreads.
 func (e *Emulator) newFiber(routine, arg uint64) *fiber {
 	e.nextFiberID++
 	base := e.Alloc(fiberStackSize, emu.ProtRead|emu.ProtWrite)
+	tls := e.Alloc(fiberTLSSize, emu.ProtRead|emu.ProtWrite)
+	// Populate bionic TLS slots: slot[0] = self, slot[1] = pthread_internal_t*.
+	_ = putU64(e.be, tls+0*8, tls)
+	_ = putU64(e.be, tls+1*8, tls+0x1000)
+	tid := e.kctx.Pid + e.nextFiberID
+	// pthread_internal_t.tid sits at offset 0x10 on LP64 bionic sdk23.
+	_ = e.WriteU32(tls+0x1000+0x10, uint32(tid))
+
 	f := &fiber{
 		id:      e.nextFiberID,
+		tid:     tid,
 		routine: routine,
 		arg:     arg,
 		sp:      base + fiberStackSize - 0x200, // 16-aligned, headroom
+		tls:     tls,
 		state:   fsRunnable,
 	}
 	e.fibers = append(e.fibers, f)
@@ -95,22 +102,22 @@ func (e *Emulator) PendingThreads() int {
 	return n
 }
 
-// RunThreads runs all spawned fibers cooperatively until none can make progress
-// (every fiber is done, or parked/waiting on a futex with no pending wake),
-// interleaving slices and saving/restoring each fiber's full CPU context across
-// yields. The main thread's CPU state is snapshotted and restored around the
-// run, so a top-level call's stack/registers are unaffected. Returns the number
-// of slices executed.
+// RunThreads runs all spawned fibers cooperatively until none can make progress.
+// The main thread's full CPU state (including TPIDR_EL0) is snapshotted and
+// restored around the run. Returns the number of slices executed.
 func (e *Emulator) RunThreads() (int, error) {
+	if e.closed() {
+		return 0, errClosed
+	}
 	if !e.anyRunnable() {
 		return 0, nil
 	}
-	// Preserve the main thread's full register state across the fiber slices.
 	mainCtx, err := e.be.SaveContext()
 	if err != nil {
 		return 0, fmt.Errorf("scheduler: save main context: %w", err)
 	}
 	defer func() {
+		e.kctx.Tid = 0
 		_ = e.be.RestoreContext(mainCtx)
 		_ = mainCtx.Free()
 	}()
@@ -156,12 +163,8 @@ func (e *Emulator) parkFiber(f *fiber) {
 	}
 }
 
-// runFiberSlice runs one fiber for up to one slice (until it yields, returns, or
-// the slice budget is spent), then snapshots it for later resumption.
-// fiberHandle is the fake pthread_t handed to the guest for a fiber.
 func fiberHandle(id int) uint64 { return uint64(0x7300 | id) }
 
-// fiberByHandle resolves a guest pthread_t back to its fiber (nil if unknown).
 func (e *Emulator) fiberByHandle(h uint64) *fiber {
 	for _, f := range e.fibers {
 		if fiberHandle(f.id) == h {
@@ -173,29 +176,31 @@ func (e *Emulator) fiberByHandle(h uint64) *fiber {
 
 func (e *Emulator) runFiberSlice(f *fiber) error {
 	e.curFiber = f
+	e.kctx.Tid = f.tid
 	e.yieldReason = yieldNone
 	e.threadCap, e.threadOps = fiberSliceCap, 0
-	e.scCount = 0 // per-slice runaway budget
-	defer func() { e.curFiber = nil; e.threadCap = 0 }()
+	e.scCount = 0
+	defer func() {
+		e.curFiber = nil
+		e.kctx.Tid = 0
+		e.threadCap = 0
+	}()
 
 	startPC := f.routine
 	if !f.started {
 		if err := e.be.RegWrite(emu.RegSP, f.sp); err != nil {
 			return err
 		}
+		_ = e.be.RegWrite(emu.RegTPIDR_EL0, f.tls)
 		_ = e.be.RegWrite(emu.RegX0, f.arg)
 		_ = e.be.RegWrite(emu.RegLR, sentinel)
 		f.started = true
 	} else {
-		// A parked fiber may have had its context freed already (parkFiber, or a
-		// failed SaveContext) while keeping started == true. RestoreContext(nil)
-		// errors, and the old error path then called Free() on the nil interface
-		// — a panic that took down the host process.
 		if f.ctx == nil {
 			f.state = fsParked
 			return nil
 		}
-		if err := e.be.RestoreContext(f.ctx); err != nil { // can't resume -> drop it
+		if err := e.be.RestoreContext(f.ctx); err != nil {
 			_ = f.ctx.Free()
 			f.ctx = nil
 			f.state = fsParked
@@ -210,7 +215,7 @@ func (e *Emulator) runFiberSlice(f *fiber) error {
 		if e.cfg.Verbose {
 			fmt.Printf("[sched] fiber %d fault: %v\n", f.id, err)
 		}
-		f.state = fsDone // a fault in a worker thread shouldn't kill the process
+		f.state = fsDone
 		return nil
 	}
 	if exited, code := e.GuestExited(); exited {
@@ -219,13 +224,12 @@ func (e *Emulator) runFiberSlice(f *fiber) error {
 
 	if pc, _ := e.be.RegRead(emu.RegPC); pc == sentinel {
 		f.state = fsDone
-		f.ret, _ = e.be.RegRead(emu.RegX0) // start_routine's return value, for pthread_join
+		f.ret, _ = e.be.RegRead(emu.RegX0)
 		return nil
 	}
-	// Yielded mid-execution — snapshot so we can resume from exactly here.
 	ctx, err := e.be.SaveContext()
 	if err != nil {
-		f.state = fsParked // backend can't snapshot -> single-slice only
+		f.state = fsParked
 		return nil
 	}
 	f.ctx = ctx
@@ -233,37 +237,52 @@ func (e *Emulator) runFiberSlice(f *fiber) error {
 	if e.yieldReason == yieldFutexWait {
 		f.state, f.waitAddr = fsWaiting, e.yieldAddr
 	} else {
-		f.state = fsSleeping // preempt / nanosleep -> eligible again next round
+		f.state = fsSleeping
 	}
 	return nil
 }
 
-// wakeFutex makes every fiber parked on uaddr runnable again; returns the count.
-func (e *Emulator) wakeFutex(uaddr uint64) int {
+func (e *Emulator) wakeFutex(uaddr uint64, maxWake uint64) int {
+	if maxWake == 0 {
+		return 0
+	}
 	n := 0
 	for _, f := range e.fibers {
 		if (f.state == fsWaiting || f.state == fsParked) && f.waitAddr == uaddr {
 			f.state = fsRunnable
+			f.waitAddr = 0
 			n++
+			if uint64(n) >= maxWake {
+				break
+			}
 		}
 	}
 	return n
 }
 
-// handleSchedSyscall services the syscalls the scheduler cares about: futex
-// (wake fibers / park the caller) and nanosleep (yield). Returns true if it
-// handled the syscall (so the kernel layer is skipped). futex WAKE is honored on
-// any thread; WAIT/sleep only suspend a fiber (the main thread never blocks).
 func (e *Emulator) handleSchedSyscall(b emu.Backend, num uint64) bool {
 	switch num {
 	case sysNRfutex:
 		uaddr, _ := b.RegRead(emu.RegX0)
 		op, _ := b.RegRead(emu.RegX1)
+		val, _ := b.RegRead(emu.RegX2)
 		switch op & 0x7f {
-		case futexOpWake:
-			_ = b.RegWrite(emu.RegX0, uint64(e.wakeFutex(uaddr)))
-		case futexOpWait:
-			_ = b.RegWrite(emu.RegX0, 0) // resume as if woken
+		case futexOpWake, futexOpWakeBitset, futexOpWakeOp:
+			maxWake := val
+			if maxWake == 0 {
+				maxWake = 1
+			}
+			_ = b.RegWrite(emu.RegX0, uint64(e.wakeFutex(uaddr, maxWake)))
+		case futexOpWait, futexOpWaitBitset:
+			// Check *uaddr == uint32(val) first per Linux futex semantics; if the
+			// word has already changed, return -EAGAIN without parking so we never
+			// suffer a lost wakeup.
+			if cur, err := e.ReadU32(uaddr); err == nil && cur != uint32(val) {
+				const eagain = ^uint64(11 - 1) // -EAGAIN (-11)
+				_ = b.RegWrite(emu.RegX0, eagain)
+				return true
+			}
+			_ = b.RegWrite(emu.RegX0, 0)
 			if e.curFiber != nil {
 				e.yieldReason, e.yieldAddr = yieldFutexWait, uaddr
 				_ = b.Stop()
@@ -272,7 +291,7 @@ func (e *Emulator) handleSchedSyscall(b emu.Backend, num uint64) bool {
 			_ = b.RegWrite(emu.RegX0, 0)
 		}
 		return true
-	case sysNRnanosleep, sysNRclockNanosleep:
+	case sysNRnanosleep, sysNRclockNanosleep, sysNRschedYield:
 		_ = b.RegWrite(emu.RegX0, 0)
 		if e.curFiber != nil {
 			e.yieldReason = yieldSleep

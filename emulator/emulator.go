@@ -1,22 +1,33 @@
-// Package emulator is gonidbg's high-level API: a minimal unidbg in Go. It boots
-// an emulated AArch64 Android process, maps + links real bionic (libc/libm/libdl)
-// and your target .so into guest memory through a selectable CPU backend
-// (Unicorn or dynarmic), services Linux syscalls and the JNI/JavaVM surface, and
-// lets you call native functions by symbol or offset and exchange memory.
+// Package emulator is gonidbg's high-level API: a full-featured Android AArch64
+// native library (.so) emulator in pure Go (plus optional Unicorn / dynarmic
+// engines). It boots an emulated AArch64 Android process, maps + links real
+// bionic (libc/libm/libdl + auto-resolved DT_NEEDED dependencies) and your
+// target .so into guest memory, services Linux syscalls and the ~232-slot
+// JNI/JavaVM surface, and lets you call native functions by symbol, offset, or
+// JNI signature, inspect/hook execution, and snapshot/pool instances.
 //
 // Typical use:
 //
-//	e, _ := emulator.New(emulator.Config{SOPath: "libfoo.so"})
+//	e, err := emulator.New(emulator.Config{SOPath: "libfoo.so"})
+//	if err != nil {
+//		log.Fatal(err)
+//	}
 //	defer e.Close()
-//	ret, _ := e.CallSymbol("add", 2, 3)   // -> 5
+//	ret, err := e.CallSymbol("add", 2, 3) // -> 5
 //
-// It is engine-agnostic and JVM-free: a single Go binary, fast cold start.
+// It is engine-agnostic and JVM-free: a single Go binary, sub-millisecond
+// dirty-page snapshot restores, and zero external Go module dependencies.
 package emulator
 
 import (
+	"debug/elf"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/sisi0318/gonidbg/dvm"
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -29,44 +40,60 @@ import (
 // Config controls how an Emulator boots.
 type Config struct {
 	// AssetRoot is the directory containing android/sdk23/... (bionic libs +
-	// synthetic /proc, properties, tzdata). Empty = auto-locate (see Locate).
+	// synthetic /proc, properties, tzdata). Empty = auto-locate via Locate("assets").
 	AssetRoot string
 	// SOPath is an optional "main" shared object to load+init at boot (its
-	// DT_INIT/init_array run, and JNI_OnLoad if exported). Empty = boot bionic
-	// only; load libraries yourself with LoadLibrary.
+	// DT_NEEDED dependencies, DT_INIT/init_array, and JNI_OnLoad run). Empty =
+	// boot bionic only; load libraries yourself with LoadLibrary.
 	SOPath string
 	// JNI is the Java callback handler the guest's JNIEnv calls dispatch to.
 	// nil = dvm.AbstractJni{} (everything returns null/0). Implement dvm.Jni (or
 	// embed dvm.AbstractJni and override a few methods) to model the Java side.
 	JNI dvm.Jni
-	// DexPath optionally loads a classes.dex at boot so FindClass/GetMethodID/
-	// GetFieldID resolve against real class/method/field metadata (signatures,
-	// superclasses) instead of being synthesized. Metadata only — no bytecode.
+	// DexPath optionally loads a classes.dex or .apk/.zip archive at boot so
+	// FindClass/GetMethodID/GetFieldID/IsInstanceOf resolve against real class,
+	// interface, method, and field metadata instead of being synthesized.
 	DexPath string
 	// ProcessName is the emulated process name reported via /proc/self/* etc.
 	ProcessName string
-	// Pid reported to the guest (getpid/gettid/...). 0 = a default.
+	// Pid reported to the guest (getpid/gettid/...). 0 = a default (28859).
 	Pid int
-	// Engine selects the CPU backend: "unicorn" | "dynarmic" | "" (auto /
-	// $GONIDBG_ENGINE / first compiled in).
+	// Engine selects the CPU backend: "interp" | "unicorn" | "dynarmic" | ""
+	// (auto / $GONIDBG_ENGINE / fastest compiled in).
 	Engine string
+	// Properties supplies static Android system property values for
+	// __system_property_get (checked before PropertyProvider). Additional values
+	// can be set dynamically with Emulator.SetProperty.
+	Properties map[string]string
 	// PropertyProvider, if set, answers the loaded .so's __system_property_get(key)
 	// calls: return (value, true) to supply a value, or ("", false) for "unset".
 	PropertyProvider func(key string) (string, bool)
-	// FileResolver, if set, is consulted for guest file opens the built-in VFS
-	// can't satisfy: return (content, true, nil) to supply a file, (nil, true,
-	// err) to force an error (e.g. a missing/denied path), or (nil, false, nil)
-	// to fall through to the default "no such file". Mirrors unidbg's IOResolver.
+	// FileResolver, if set, is consulted for guest file opens before built-in VFS
+	// mappings: return (content, true, nil) to supply a file, (nil, true, err)
+	// to force an error, or (nil, false, nil) to fall through. Mirrors unidbg's
+	// IOResolver.
 	FileResolver func(path string) ([]byte, bool, error)
+	// DisableAutoNeeded disables automatic resolution and loading of DT_NEEDED
+	// shared libraries from the target .so's directory and sdk23 sysroot.
+	DisableAutoNeeded bool
+	// Logcat, if non-nil, receives formatted messages emitted by the guest via
+	// Android's liblog (__android_log_print / __android_log_vprint / __android_log_write).
+	// prio follows Android's ANDROID_LOG_* constants (3=D, 4=I, 5=W, 6=E, 7=F).
+	Logcat func(prio int, tag, msg string)
+	// Strace, if non-nil, logs every serviced Linux syscall with decoded path/fd
+	// arguments and symbolic errno names (independent of Verbose).
+	Strace io.Writer
+	// JNITrace, if non-nil, logs every JNIEnv upcall with Java signatures and
+	// decoded string/array return previews (independent of Verbose).
+	JNITrace io.Writer
 	// Verbose logs each syscall / JNI call / unresolved import.
 	Verbose bool
 	// Epoch, if non-zero, pins the guest clock (gettimeofday/clock_gettime) to this
 	// fixed Unix time (seconds) instead of the host clock — for deterministic,
-	// reproducible runs (e.g. reverse-engineering a time-dependent signature).
+	// reproducible runs.
 	Epoch int64
 	// RandSeed, if non-zero, pins getrandom to a ChaCha8 stream seeded with it
-	// instead of host entropy. Same purpose as Epoch: replaying a run whose guest
-	// nonces must come out identical. Leave zero for real randomness.
+	// instead of host entropy. Leave zero for real randomness.
 	RandSeed int64
 }
 
@@ -86,15 +113,61 @@ const (
 
 // Module is one loaded shared object.
 type Module struct {
-	Name string
-	Base uint64
-	Img  *loader.Image
+	Name   string
+	Base   uint64
+	Img    *loader.Image
+	path   string
+	sysLib bool
+	deps   []*Module
+	inited bool
+}
+
+// Sym looks up an exported symbol within this specific module (ignoring global
+// symbol precedence across other loaded libraries).
+func (m *Module) Sym(name string) (uint64, bool) {
+	if m == nil || m.Img == nil {
+		return 0, false
+	}
+	off, ok := m.Img.Exports[name]
+	if !ok {
+		return 0, false
+	}
+	return m.Base + off, true
+}
+
+// Size returns the page-aligned memory span of the module.
+func (m *Module) Size() uint64 {
+	if m == nil || m.Img == nil {
+		return 0
+	}
+	return (m.Img.LoadSpan + 0xfff) &^ 0xfff
+}
+
+// End returns m.Base + m.Size().
+func (m *Module) End() uint64 { return m.Base + m.Size() }
+
+// Path returns the host path from which the module was loaded, if any.
+func (m *Module) Path() string {
+	if m == nil {
+		return ""
+	}
+	return m.path
+}
+
+func (m *Module) guestPath(procName string) string {
+	if m.sysLib {
+		return "/system/lib64/" + m.Name
+	}
+	if procName == "" {
+		procName = "com.gonidbg.app"
+	}
+	return "/data/app/" + procName + "-1/lib/arm64/" + m.Name
 }
 
 // Emulator is one isolated guest process.
 type Emulator struct {
 	cfg    Config
-	engine string // resolved CPU engine name ("unicorn" / "dynarmic")
+	engine string // resolved CPU engine name ("interp" / "unicorn" / "dynarmic")
 	be     emu.Backend
 	mem    *memory.Space
 	vm     *dvm.VM
@@ -102,6 +175,7 @@ type Emulator struct {
 	kctx   *kernel.Context
 
 	modules  []*Module
+	loading  map[string]bool   // cycle guard for recursive DT_NEEDED loads
 	main     *Module           // the Config.SOPath module, if any
 	syms     map[string]uint64 // global export table
 	nextBase uint64
@@ -110,27 +184,33 @@ type Emulator struct {
 	stubHits map[string]int
 	scCount  int // syscalls in current CallFunc (runaway guard)
 
-	jniEnv      uint64         // guest JNIEnv* (points to a stub function table)
-	javaVM      uint64         // guest JavaVM*
-	getEnvStub  uint64         // JavaVM->GetEnv svc stub (special-cased)
-	jniDispatch map[uint64]int // JNIEnv stub addr -> JNINativeInterface index
-	classRefs   map[string]dvm.Ref
-	classMeta   *dvm.Class             // java/lang/Class
-	natives     map[string]uint64      // "class.name+sig" -> registered native fn ptr
-	methods     map[dvm.Ref]*methodRef // jmethodID -> (class, method)
-	fields      map[dvm.Ref]*fieldRef  // jfieldID -> (class, field)
-	// staticFields backs SetStatic<Type>Field/GetStatic<Type>Field, keyed by
-	// "Class->name:Sig". Kept here rather than on dvm.Class because Restore
-	// rewinds this map but deliberately never rewinds the class registry.
+	jniEnv       uint64         // guest JNIEnv* (points to a stub function table)
+	javaVM       uint64         // guest JavaVM*
+	getEnvStub   uint64         // JavaVM->GetEnv svc stub (special-cased)
+	jniDispatch  map[uint64]int // JNIEnv stub addr -> JNINativeInterface index
+	classRefs    map[string]dvm.Ref
+	classMeta    *dvm.Class             // java/lang/Class
+	natives      map[string]uint64      // "class.name+sig" -> registered native fn ptr
+	methods      map[dvm.Ref]*methodRef // jmethodID -> (class, method)
+	fields       map[dvm.Ref]*fieldRef  // jfieldID -> (class, field)
 	staticFields map[string]uint64
 	classFilter  map[string]bool    // FindClass allow-set (nil = allow all)
-	arrayPins    map[uint64]dvm.Ref // GetByteArrayElements ptr -> array ref (copy-back)
+	arrayPins    map[uint64]dvm.Ref // Get*ArrayElements ptr -> array ref (copy-back)
+	jniScratch   map[uint64]bool    // GetString*Chars ptrs eligible for Free on Release*
 	pendingExc   bool               // a pending JNI exception (Throw/ThrowNew)
 
-	hostByName map[string]hostFn // libc funcs we implement in Go (override bionic)
+	hostByName map[string]hostFn // libc/libdl funcs we implement in Go
+	hostStubs  map[string]uint64 // canonical stub address per hostByName
 	hostImpl   map[uint64]hostFn // svc addr -> host impl
 	replaced   map[uint64]hostFn // user Replace()d functions (svc addr -> Go impl)
+	origBytes  map[uint64][]byte // original 8 bytes saved before Replace()
+	props      map[string]string // dynamic SetProperty overrides
 	atRandom   uint64            // guest ptr to 16 "random" bytes (AT_RANDOM)
+
+	// dynamic linker (dlopen / dlsym / dlerror / dladdr) state
+	dlErr      string
+	dlErrBuf   uint64
+	dlStrCache map[string]uint64
 
 	// cooperative scheduler state (see scheduler.go)
 	fibers      []*fiber // pthread_create'd threads
@@ -151,13 +231,105 @@ func (e *Emulator) Modules() []*Module { return e.modules }
 // MainModule returns the Config.SOPath module (nil if none was given).
 func (e *Emulator) MainModule() *Module { return e.main }
 
+// FindModule locates an already-loaded module by name, basename, SONAME, or
+// Android sysroot filename alias (libc++.so <-> libcpp.so, libstdc++.so <-> libstdcpp.so).
+func (e *Emulator) FindModule(name string) *Module {
+	base := filepath.Base(name)
+	alt := sysLibAlias(base)
+	for _, m := range e.modules {
+		if m.Name == name || m.Name == base || (alt != "" && m.Name == alt) {
+			return m
+		}
+		if m.Img != nil && m.Img.Soname != "" && (m.Img.Soname == name || m.Img.Soname == base) {
+			return m
+		}
+	}
+	return nil
+}
+
+// ModuleAt returns the loaded module whose address span contains addr, or nil.
+func (e *Emulator) ModuleAt(addr uint64) *Module {
+	for _, m := range e.modules {
+		if addr >= m.Base && addr < m.Base+m.Img.LoadSpan {
+			return m
+		}
+	}
+	return nil
+}
+
 // VM returns the fake Dalvik VM (class registry + handle table).
 func (e *Emulator) VM() *dvm.VM { return e.vm }
 
+// AddFile injects or replaces an in-memory file in the guest VFS at guestPath
+// (e.g. "/data/local/tmp/config.json"). Pass nil data to remove an injected file.
+func (e *Emulator) AddFile(guestPath string, data []byte) {
+	e.fs.PutFile(guestPath, data)
+}
+
+// SetProperty sets or overrides an Android system property visible to the
+// guest's __system_property_get calls (even if called after New).
+func (e *Emulator) SetProperty(key, val string) {
+	if e.props == nil {
+		e.props = map[string]string{}
+	}
+	e.props[key] = val
+	e.installHostFn("__system_property_get", hostSystemPropertyGet)
+}
+
+// GetProperty resolves a system property using the same precedence as
+// __system_property_get: SetProperty -> Config.Properties -> Config.PropertyProvider.
+func (e *Emulator) GetProperty(key string) (string, bool) {
+	if v, ok := e.props[key]; ok {
+		return v, true
+	}
+	if v, ok := e.cfg.Properties[key]; ok {
+		return v, true
+	}
+	if e.cfg.PropertyProvider != nil {
+		return e.cfg.PropertyProvider(key)
+	}
+	return "", false
+}
+
+// StubHits returns a snapshot of how many times each unresolved import stub
+// was invoked (useful for diagnosing missing symbols in reverse engineering).
+func (e *Emulator) StubHits() map[string]int {
+	out := make(map[string]int, len(e.stubHits))
+	for k, v := range e.stubHits {
+		out[k] = v
+	}
+	return out
+}
+
+// UnimplementedSyscalls returns a map of unimplemented syscall numbers -> hit counts.
+func (e *Emulator) UnimplementedSyscalls() map[uint64]int {
+	if e.kctx == nil {
+		return nil
+	}
+	return e.kctx.UnimplementedHits()
+}
+
+// SetStrace attaches or detaches a live syscall trace writer.
+func (e *Emulator) SetStrace(w io.Writer) {
+	e.cfg.Strace = w
+	if e.kctx != nil {
+		e.kctx.Strace = w
+	}
+}
+
+// SetJNITrace attaches or detaches a live JNI upcall trace writer.
+func (e *Emulator) SetJNITrace(w io.Writer) {
+	e.cfg.JNITrace = w
+}
+
+// SetLogcat attaches or detaches a callback for Android liblog output.
+func (e *Emulator) SetLogcat(fn func(prio int, tag, msg string)) {
+	e.cfg.Logcat = fn
+}
+
 // SetFoundClassFilter restricts which classes FindClass reports as found: a
 // class not on the list resolves to NULL with a pending exception (like
-// unidbg's vm.addFilterFoundClass, which native anti-tamper checks rely on).
-// Pass the full allow-list; nil/empty clears the filter (every class found).
+// unidbg's vm.addFilterFoundClass). Pass nil/empty to allow all classes.
 func (e *Emulator) SetFoundClassFilter(names []string) {
 	if len(names) == 0 {
 		e.classFilter = nil
@@ -170,20 +342,23 @@ func (e *Emulator) SetFoundClassFilter(names []string) {
 	e.classFilter = m
 }
 
-// LoadDex parses a classes.dex and registers its classes/methods/fields into the
-// VM (metadata only — no bytecode execution). Returns the class count.
+// LoadDex parses a classes.dex or an .apk/.zip archive (all classes*.dex entries)
+// and registers its classes/interfaces/methods/fields into the VM.
 func (e *Emulator) LoadDex(path string) (int, error) { return e.vm.LoadDexFile(path) }
 
 // GuestExited reports whether the guest called exit/exit_group and its code.
 func (e *Emulator) GuestExited() (bool, int) { return e.kctx.Exited, e.kctx.ExitCode }
 
-// Engine reports which CPU engine this emulator is running on ("unicorn" /
-// "dynarmic"), as resolved from Config.Engine / $GONIDBG_ENGINE / the default.
+// Engine reports which CPU engine this emulator is running on ("interp" /
+// "unicorn" / "dynarmic").
 func (e *Emulator) Engine() string { return e.engine }
 
 // New boots an emulator: prepares the address space, maps bionic, and (if
-// Config.SOPath is set) loads + initializes the main library.
+// Config.SOPath is set) loads + initializes the main library and its dependencies.
 func New(cfg Config) (_ *Emulator, err error) {
+	if cfg.AssetRoot == "" {
+		cfg.AssetRoot = Locate("assets")
+	}
 	engine, err := emu.Resolve(cfg.Engine)
 	if err != nil {
 		return nil, fmt.Errorf("backend: %w", err)
@@ -192,10 +367,6 @@ func New(cfg Config) (_ *Emulator, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("backend(%s): %w", engine, err)
 	}
-	// Release the engine on any failure from here on. Only the boot() error used
-	// to do this, so a pool retrying New() after a transient failure (a bad
-	// DexPath, MemMap under memory pressure) leaked a live engine each time —
-	// and on Windows a dedicated, never-joined C thread with it.
 	defer func() {
 		if err != nil {
 			_ = be.Close()
@@ -212,22 +383,29 @@ func New(cfg Config) (_ *Emulator, err error) {
 		mem:          memory.NewSpace(),
 		vm:           dvm.NewVM(),
 		fs:           vfs.New(cfg.AssetRoot, pid, cfg.ProcessName),
+		loading:      map[string]bool{},
 		syms:         map[string]uint64{},
 		nextBase:     moduleBase,
 		nextStub:     stubBase,
 		stubs:        map[uint64]string{},
 		stubHits:     map[string]int{},
 		hostByName:   map[string]hostFn{},
+		hostStubs:    map[string]uint64{},
 		hostImpl:     map[uint64]hostFn{},
 		replaced:     map[uint64]hostFn{},
+		origBytes:    map[uint64][]byte{},
+		props:        map[string]string{},
+		dlStrCache:   map[string]uint64{},
 		jniDispatch:  map[uint64]int{},
 		classRefs:    map[string]dvm.Ref{},
 		natives:      map[string]uint64{},
 		methods:      map[dvm.Ref]*methodRef{},
 		fields:       map[dvm.Ref]*fieldRef{},
 		arrayPins:    map[uint64]dvm.Ref{},
+		jniScratch:   map[uint64]bool{},
 		staticFields: map[string]uint64{},
 	}
+	e.fs.SetMapsGen(e.formatMaps)
 	if cfg.FileResolver != nil {
 		e.fs.SetFallback(cfg.FileResolver)
 	}
@@ -246,10 +424,18 @@ func New(cfg Config) (_ *Emulator, err error) {
 			fmt.Printf("[dex] %s -> %d classes\n", cfg.DexPath, nc)
 		}
 	}
-	registerHostFns(e) // libc functions we implement in Go (need no libc init)
-	e.kctx = &kernel.Context{B: be, Mem: e.mem, VFS: e.fs, Pid: pid, Verbose: cfg.Verbose, Epoch: cfg.Epoch, RandSeed: cfg.RandSeed}
+	e.kctx = &kernel.Context{
+		B:        be,
+		Mem:      e.mem,
+		VFS:      e.fs,
+		Pid:      pid,
+		Verbose:  cfg.Verbose,
+		Strace:   cfg.Strace,
+		Epoch:    cfg.Epoch,
+		RandSeed: cfg.RandSeed,
+	}
 
-	// Reserve fixed regions.
+	// Reserve fixed regions before registerHostFns (which allocates AT_RANDOM / stubs).
 	if err := be.MemMap(stubBase, stubSize, emu.ProtAll); err != nil {
 		return nil, fmt.Errorf("map stubs: %w", err)
 	}
@@ -259,13 +445,12 @@ func New(cfg Config) (_ *Emulator, err error) {
 	if err := be.MemMap(tlsBase, tlsSize, emu.ProtRead|emu.ProtWrite); err != nil {
 		return nil, fmt.Errorf("map tls: %w", err)
 	}
+	registerHostFns(e)
 	// SP near top of stack (16-aligned).
 	_ = be.RegWrite(emu.RegSP, stackBase+stackSize-0x200)
 
 	// bionic TLS: TPIDR_EL0 -> slot array; slot[TLS_SLOT_THREAD_ID] -> a mapped
-	// pthread_internal_t (zeroed). Without this, libc reads a NULL thread ptr
-	// and faults writing thread-local fields. The struct lives inside the TLS
-	// region so its fields are always mapped.
+	// pthread_internal_t (zeroed, with tid populated).
 	const (
 		tlsSlotSelf     = 0 // __get_tls()[0] = tls base
 		tlsSlotThreadID = 1 // -> pthread_internal_t*
@@ -274,6 +459,7 @@ func New(cfg Config) (_ *Emulator, err error) {
 	_ = be.RegWrite(emu.RegTPIDR_EL0, tlsBase)
 	_ = putU64(be, tlsBase+tlsSlotSelf*8, tlsBase)
 	_ = putU64(be, tlsBase+tlsSlotThreadID*8, pthreadStruct)
+	_ = e.WriteU32(pthreadStruct+0x10, uint32(pid))
 
 	// Route SVC: distinguish import-stub calls (by PC) from real syscalls.
 	if _, err := be.HookInterrupt(e.onInterrupt); err != nil {
@@ -286,28 +472,38 @@ func New(cfg Config) (_ *Emulator, err error) {
 			fmt.Printf("[mem] INVALID access type=%d addr=0x%x size=%d value=0x%x pc=0x%x (%s)\n",
 				typ, addr, size, uint64(val), pc, e.NearestSym(pc))
 		}
-		return false // do not auto-recover; surface the error
+		return false
 	}); err != nil {
 		return nil, err
 	}
 
 	if err := e.boot(); err != nil {
-		_ = be.Close()
 		return nil, err
 	}
 	return e, nil
 }
 
-// boot maps bionic, then (if configured) loads + initializes the main library.
+// boot maps core bionic libraries, binds canonical host overrides into the
+// global symbol table, and (if configured) loads + initializes Config.SOPath.
 func (e *Emulator) boot() error {
-	lib := e.cfg.AssetRoot + "/android/sdk23/lib64/"
+	lib := filepath.Join(e.cfg.AssetRoot, "android", "sdk23", "lib64")
 	for _, l := range []string{"libc.so", "libm.so", "libdl.so"} {
-		if _, err := e.LoadModule(lib+l, l); err != nil {
+		m, err := e.loadModuleInternal(filepath.Join(lib, l), l, true)
+		if err != nil {
 			return fmt.Errorf("load %s: %w", l, err)
 		}
+		// Core bionic libraries require kernel/linker preinit structures we
+		// replace on the host side, so mark their init_array as already handled.
+		m.inited = true
+	}
+	// Ensure every host-implemented symbol points to its canonical stub in e.syms
+	// so e.Sym("dlopen"), dlsym(RTLD_DEFAULT, "dlopen"), and e.ReplaceSymbol("dlopen", ...)
+	// all target the exact same interceptable stub address as PLT/GOT relocations.
+	for name, fn := range e.hostByName {
+		e.ensureHostStub(name, fn)
 	}
 	if e.cfg.SOPath == "" {
-		return nil // bionic only; caller will LoadLibrary explicitly
+		return nil
 	}
 	m, err := e.LoadLibrary(e.cfg.SOPath)
 	if err != nil {
@@ -317,70 +513,207 @@ func (e *Emulator) boot() error {
 	return nil
 }
 
-// LoadLibrary maps + links a shared object, runs its initializers (DT_INIT +
-// init_array) and, if it exports JNI_OnLoad, calls that with the JavaVM.
-// Analogous to unidbg's Emulator.loadLibrary. Returns the loaded Module.
+func (e *Emulator) ensureHostStub(name string, fn hostFn) uint64 {
+	if a, ok := e.hostStubs[name]; ok {
+		e.hostImpl[a] = fn
+		e.syms[name] = a
+		return a
+	}
+	a := e.makeStub("host:" + name)
+	e.hostStubs[name] = a
+	e.hostImpl[a] = fn
+	e.syms[name] = a
+	return a
+}
+
+func (e *Emulator) installHostFn(name string, fn hostFn) {
+	e.hostByName[name] = fn
+	e.ensureHostStub(name, fn)
+}
+
+// LoadLibrary maps + links a shared object (and any resolvable DT_NEEDED
+// dependencies), runs its initializers (DT_INIT + init_array in dependency
+// order) and, if THIS module exports JNI_OnLoad, invokes JNI_OnLoad(JavaVM*, 0).
+// If e.main is not yet set, the first user library loaded via LoadLibrary
+// becomes MainModule().
 func (e *Emulator) LoadLibrary(path string) (*Module, error) {
 	m, err := e.LoadModule(path, filepath.Base(path))
 	if err != nil {
 		return nil, err
 	}
+	if e.main == nil && !m.sysLib {
+		e.main = m
+	}
 	if err := e.RunInit(m); err != nil {
 		return nil, err
 	}
-	if jni, ok := e.Sym("JNI_OnLoad"); ok {
+	if jni, ok := m.Sym("JNI_OnLoad"); ok {
 		if _, err := e.CallFunc(jni, e.JavaVM(), 0); err != nil {
-			return nil, fmt.Errorf("JNI_OnLoad: %w", err)
+			return nil, fmt.Errorf("JNI_OnLoad (%s): %w", m.Name, err)
 		}
 		if exited, code := e.GuestExited(); exited {
-			return nil, fmt.Errorf("guest exit_group(%d) during JNI_OnLoad", code)
+			return nil, fmt.Errorf("guest exit_group(%d) during JNI_OnLoad (%s)", code, m.Name)
 		}
 	}
 	return m, nil
 }
 
-// LoadModule maps + links a shared object and records its exports (no init run).
+// LoadModule maps + links a shared object from disk and records its exports
+// (without running DT_INIT/init_array or JNI_OnLoad).
 func (e *Emulator) LoadModule(path, name string) (*Module, error) {
+	return e.loadModuleInternal(path, name, false)
+}
+
+// LoadModuleBytes maps + links an in-memory ELF shared object and records its
+// exports (without running DT_INIT/init_array).
+func (e *Emulator) LoadModuleBytes(raw []byte, name string) (*Module, error) {
+	img, err := loader.ParseBytes(name, raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", name, err)
+	}
+	return e.linkImage(img, "", name, false)
+}
+
+func (e *Emulator) loadModuleInternal(path, name string, sysLib bool) (*Module, error) {
+	cleanPath := filepath.Clean(path)
+	for _, existing := range e.modules {
+		if existing.path != "" && filepath.Clean(existing.path) == cleanPath {
+			return existing, nil
+		}
+	}
 	img, err := loader.Parse(path)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", name, err)
 	}
+	return e.linkImage(img, path, name, sysLib)
+}
+
+func (e *Emulator) linkImage(img *loader.Image, path, name string, sysLib bool) (*Module, error) {
+	e.loading[name] = true
+	if img.Soname != "" {
+		e.loading[img.Soname] = true
+	}
+	defer func() {
+		delete(e.loading, name)
+		if img.Soname != "" {
+			delete(e.loading, img.Soname)
+		}
+	}()
+
+	var deps []*Module
+	if !sysLib && !e.cfg.DisableAutoNeeded {
+		for _, needed := range img.Needed {
+			if dep := e.FindModule(needed); dep != nil {
+				deps = append(deps, dep)
+				continue
+			}
+			if e.loading[needed] {
+				continue
+			}
+			depPath, depSys := e.locateNeeded(needed, path)
+			if depPath == "" {
+				if e.cfg.Verbose {
+					fmt.Printf("[link] DT_NEEDED %s (for %s) not found on disk — unresolved imports will stub\n", needed, name)
+				}
+				continue
+			}
+			depMod, err := e.loadModuleInternal(depPath, needed, depSys)
+			if err != nil {
+				if e.cfg.Verbose {
+					fmt.Printf("[link] DT_NEEDED %s load failed (%v) — continuing\n", needed, err)
+				}
+				continue
+			}
+			deps = append(deps, depMod)
+		}
+	}
+
 	base := e.nextBase
 	span := (img.LoadSpan + 0xfff) &^ 0xfff
-	e.nextBase = base + span + 0x100000 // gap between modules
+	e.nextBase = base + span + 0x100000 // 1 MiB guard gap between modules
 
 	if err := img.Apply(e.be, base, e.resolveSymbol); err != nil {
 		return nil, fmt.Errorf("link %s: %w", name, err)
 	}
 	for n, off := range img.Exports {
+		if fn, isHost := e.hostByName[n]; isHost {
+			stub := e.ensureHostStub(n, fn)
+			if off+8 <= img.LoadSpan {
+				addr := base + off
+				fnCopy := fn
+				e.hostImpl[addr] = func(em *Emulator, b emu.Backend) {
+					if rep, ok := em.replaced[stub]; ok {
+						rep(em, b)
+						return
+					}
+					fnCopy(em, b)
+				}
+				_ = e.be.MemWrite(addr, []byte{0x01, 0x00, 0x00, 0xd4, 0xc0, 0x03, 0x5f, 0xd6})
+			}
+			continue
+		}
 		if _, exists := e.syms[n]; !exists {
 			e.syms[n] = base + off
 		}
 	}
-	m := &Module{Name: name, Base: base, Img: img}
+	_ = e.be.FlushCache()
+	m := &Module{Name: name, Base: base, Img: img, path: path, sysLib: sysLib, deps: deps}
 	e.modules = append(e.modules, m)
 	if e.cfg.Verbose {
-		fmt.Printf("[load] %-20s base=0x%x span=0x%x exports=%d\n", name, base, span, len(img.Exports))
+		fmt.Printf("[load] %-20s base=0x%x span=0x%x exports=%d needed=%v\n",
+			name, base, span, len(img.Exports), img.Needed)
 	}
 	return m, nil
 }
 
-// resolveSymbol satisfies loader.Resolver: global export, else a svc stub.
+// sysLibAlias translates Android SONAMEs whose characters cannot be stored
+// cleanly on all filesystems / git checkouts onto our bundled sdk23 filenames.
+func sysLibAlias(name string) string {
+	switch name {
+	case "libc++.so":
+		return "libcpp.so"
+	case "libcpp.so":
+		return "libc++.so"
+	case "libstdc++.so":
+		return "libstdcpp.so"
+	case "libstdcpp.so":
+		return "libstdc++.so"
+	}
+	return ""
+}
+
+func (e *Emulator) locateNeeded(needed, parentPath string) (hostPath string, sysLib bool) {
+	base := filepath.Base(needed)
+	if parentPath != "" {
+		cand := filepath.Join(filepath.Dir(parentPath), base)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand, false
+		}
+	}
+	sysDir := filepath.Join(e.cfg.AssetRoot, "android", "sdk23", "lib64")
+	for _, fname := range []string{base, sysLibAlias(base)} {
+		if fname == "" {
+			continue
+		}
+		cand := filepath.Join(sysDir, fname)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// resolveSymbol satisfies loader.Resolver: host override, global export, else a svc stub.
 func (e *Emulator) resolveSymbol(name string, weak bool) (uint64, bool) {
-	if fn, ok := e.hostByName[name]; ok { // Go override for libc funcs needing init
-		a := e.makeStub("host:" + name)
-		e.hostImpl[a] = fn
-		return a, true
+	if fn, ok := e.hostByName[name]; ok {
+		return e.ensureHostStub(name, fn), true
 	}
 	if a, ok := e.syms[name]; ok {
 		return a, true
 	}
 	if weak {
-		// Nothing defines it, and it is only weakly referenced — leave it NULL so
-		// the guest's `if (&sym) sym();` probe answers correctly. A stub here
-		// would be non-NULL, sending every such probe down the "present" branch:
-		// a library that tests for __cxa_thread_atexit_impl would take the modern
-		// path and then silently never run its TLS destructors.
+		// Leave undefined weak symbols NULL so guest `if (&sym) sym();` probes
+		// take the fallback branch instead of hitting a no-op stub.
 		return 0, false
 	}
 	return e.makeStub(name), true
@@ -396,15 +729,14 @@ func (e *Emulator) makeStub(name string) uint64 {
 	return a
 }
 
-// SetupJNI builds a minimal JavaVM + JNIEnv in guest memory: both are pointers
-// to function tables filled with svc stubs, so any vm->/env-> call traps to Go.
-// GetEnv is special-cased to hand back the JNIEnv. Sets e.javaVM.
+// SetupJNI builds a JavaVM + JNIEnv in guest memory: both are pointers to
+// function tables filled with svc stubs, so any vm->/env-> call traps to Go.
 func (e *Emulator) SetupJNI() uint64 {
 	const envSlots = 256 // > 232 JNINativeInterface entries
 	envTable := e.Alloc(envSlots*8, emu.ProtRead|emu.ProtWrite)
 	for i := 0; i < envSlots; i++ {
 		stub := e.makeStub(fmt.Sprintf("JNIEnv[%d]", i))
-		e.jniDispatch[stub] = i // dispatched in onInterrupt -> handleJNI
+		e.jniDispatch[stub] = i
 		_ = putU64(e.be, envTable+uint64(i)*8, stub)
 	}
 	envPtr := e.Alloc(8, emu.ProtRead|emu.ProtWrite)
@@ -417,12 +749,9 @@ func (e *Emulator) SetupJNI() uint64 {
 		_ = putU64(e.be, vmTable+uint64(i)*8, e.makeStub(fmt.Sprintf("JavaVM[%d]", i)))
 	}
 	e.getEnvStub = e.makeStub("JavaVM!GetEnv")
+	_ = putU64(e.be, vmTable+4*8, e.getEnvStub) // AttachCurrentThread
 	_ = putU64(e.be, vmTable+6*8, e.getEnvStub) // GetEnv
-	_ = putU64(e.be, vmTable+4*8, e.getEnvStub) // AttachCurrentThread (also yields env)
-	// AttachCurrentThreadAsDaemon: a generic stub would answer JNI_OK without
-	// writing *p_env, and the worker thread would then dereference an
-	// uninitialised stack slot as its JNIEnv*. It yields an env just like slot 4.
-	_ = putU64(e.be, vmTable+7*8, e.getEnvStub)
+	_ = putU64(e.be, vmTable+7*8, e.getEnvStub) // AttachCurrentThreadAsDaemon
 	vmPtr := e.Alloc(8, emu.ProtRead|emu.ProtWrite)
 	_ = putU64(e.be, vmPtr, vmTable)
 	e.javaVM = vmPtr
@@ -438,7 +767,7 @@ func (e *Emulator) JavaVM() uint64 {
 }
 
 // JNIEnv returns the guest JNIEnv* (a pointer to the function table), building
-// the JNI tables on first use. Pass it to native functions that take a JNIEnv*.
+// the JNI tables on first use.
 func (e *Emulator) JNIEnv() uint64 {
 	if e.jniEnv == 0 {
 		e.SetupJNI()
@@ -458,18 +787,12 @@ func (e *Emulator) insnAt(addr uint64) (uint32, bool) {
 	return binary.LittleEndian.Uint32(raw), true
 }
 
-// AArch64 exception-generating instructions, all in the same encoding group and
-// distinguished by bits 23:21 (imm16 sits at 20:5).
-func isSVCInsn(insn uint32) bool { return insn&0xffe0001f == 0xd4000001 } // SVC #imm
-func isTrapInsn(insn uint32) bool { // BRK / HLT — do NOT advance PC
+func isSVCInsn(insn uint32) bool { return insn&0xffe0001f == 0xd4000001 }
+func isTrapInsn(insn uint32) bool {
 	op := insn & 0xffe0001f
 	return op == 0xd4200000 || op == 0xd4400000
 }
 
-// isGuestSyscall reports whether the exception that stopped execution at pc was
-// really an SVC. An SVC advances PC, so the instruction lives at pc-4; a BRK or
-// HLT leaves PC on the trapping instruction itself, which matters because pc-4
-// could then be an unrelated (already-serviced) SVC.
 func (e *Emulator) isGuestSyscall(pc uint64) bool {
 	if cur, ok := e.insnAt(pc); ok && isTrapInsn(cur) {
 		return false
@@ -478,17 +801,18 @@ func (e *Emulator) isGuestSyscall(pc uint64) bool {
 	return ok && isSVCInsn(prev)
 }
 
-// onInterrupt handles SVC: a stub call (unresolved import) or a real syscall.
+// onInterrupt handles SVC: a stub call (replaced fn, JNI slot, host fn, or
+// unresolved import) or a real Linux syscall.
 func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 	pc, _ := b.RegRead(emu.RegPC)
-	svc := pc - 4            // unicorn advances PC past the svc
-	if svc == e.getEnvStub { // JavaVM->GetEnv(vm, void** env, version)
+	svc := pc - 4
+	if svc == e.getEnvStub { // JavaVM->GetEnv / AttachCurrentThread*
 		envpp, _ := b.RegRead(emu.RegX1)
 		_ = putU64(b, envpp, e.jniEnv)
 		_ = b.RegWrite(emu.RegX0, 0) // JNI_OK
 		return
 	}
-	if fn, ok := e.replaced[svc]; ok { // user Replace()d function
+	if fn, ok := e.replaced[svc]; ok { // user Replace()d function (checked before hostImpl!)
 		fn(e, b)
 		return
 	}
@@ -496,7 +820,7 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 		e.handleJNI(idx, b)
 		return
 	}
-	if fn, ok := e.hostImpl[svc]; ok { // Go-implemented libc function
+	if fn, ok := e.hostImpl[svc]; ok { // Go-implemented libc/libdl function
 		fn(e, b)
 		return
 	}
@@ -505,21 +829,9 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 		if e.cfg.Verbose {
 			fmt.Printf("[stub] %s() -> 0\n", name)
 		}
-		_ = b.RegWrite(emu.RegX0, 0) // optimistic default
+		_ = b.RegWrite(emu.RegX0, 0)
 		return
 	}
-	// Nothing above matched, so this is about to be serviced as a guest syscall.
-	// Check that it actually is one first: unicorn routes *every* AArch64
-	// exception through this hook (undefined instruction, BRK, ...) and reports
-	// a QEMU EXCP_* code in intno, while dynarmic only calls it for SVC and puts
-	// the SVC immediate there — so intno alone can't be trusted to mean the same
-	// thing. The instruction can.
-	//
-	// Getting this wrong is not subtle: an obfuscated .so executing `brk #0` (a
-	// standard anti-debug trap) would run whatever syscall X8 happened to hold —
-	// 215 is munmap on live guest memory, 94 is exit_group. And because a
-	// synchronous debug exception does not advance PC, it would repeat until the
-	// runaway guard tripped.
 	if !e.isGuestSyscall(pc) {
 		insn, _ := e.insnAt(pc)
 		fmt.Printf("[cpu] non-syscall exception at pc=0x%x (insn=%#08x intno=%d) %s — stopping\n",
@@ -527,8 +839,6 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 		_ = b.Stop()
 		return
 	}
-	// Scheduler hooks (futex / nanosleep) drive cooperative switching — futex
-	// WAKE wakes parked fibers regardless of caller; WAIT/sleep yield a fiber.
 	if num, _ := b.RegRead(emu.RegX8); e.handleSchedSyscall(b, num) {
 		return
 	}
@@ -539,8 +849,6 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 		return
 	}
 	e.kctx.Dispatch()
-	// Preempt the running fiber after a serviced syscall (a clean instruction
-	// boundary, so its full context snapshots correctly) when its slice is spent.
 	if e.threadCap > 0 {
 		e.threadOps++
 		if e.threadOps > e.threadCap {
@@ -550,33 +858,64 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 	}
 }
 
-// CallFunc invokes guest code at addr with up to 8 integer args (X0..X7),
-// returning X0. LR is set to a sentinel so emulation stops on return.
+// CallFunc invokes guest code at addr with any number of integer/pointer args
+// (X0..X7, spilling args[8:] onto a 16-byte-aligned AAPCS64 stack frame),
+// returning X0. LR is set to a sentinel so emulation stops cleanly on return.
 func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
 	if e.closed() {
 		return 0, errClosed
 	}
-	regs := []emu.Reg{emu.RegX0, emu.RegX1, emu.RegX2, emu.RegX3, emu.RegX4, emu.RegX5, emu.RegX6, emu.RegX7}
-	if len(args) > len(regs) {
-		return 0, fmt.Errorf("CallFunc: >8 args not supported")
+	var origSP uint64
+	spilled := len(args) > 8
+	if spilled {
+		var err error
+		origSP, err = e.be.RegRead(emu.RegSP)
+		if err != nil {
+			return 0, err
+		}
+		spill := args[8:]
+		space := (uint64(len(spill))*8 + 15) &^ 15 // 16-byte aligned per AAPCS64
+		sp := origSP - space
+		for i, v := range spill {
+			if err := putU64(e.be, sp+uint64(i)*8, v); err != nil {
+				return 0, err
+			}
+		}
+		if err := e.be.RegWrite(emu.RegSP, sp); err != nil {
+			return 0, err
+		}
+		defer func() { _ = e.be.RegWrite(emu.RegSP, origSP) }()
 	}
-	for i, a := range args {
-		if err := e.be.RegWrite(regs[i], a); err != nil {
+
+	regArgs := args
+	if len(regArgs) > 8 {
+		regArgs = regArgs[:8]
+	}
+	e.scCount = 0
+	if fc, ok := e.be.(emu.FastCaller); ok {
+		x0, pc, err := fc.FastCall(addr, sentinel, regArgs)
+		if err != nil {
+			return 0, fmt.Errorf("emu_start @0x%x: %w", addr, err)
+		}
+		if pc != sentinel {
+			if e.kctx.Exited {
+				return 0, fmt.Errorf("call @0x%x: guest exited (code %d) before returning", addr, e.kctx.ExitCode)
+			}
+			return 0, fmt.Errorf("call @0x%x: stopped at 0x%x, not the return sentinel", addr, pc)
+		}
+		return x0, nil
+	}
+	for i, a := range regArgs {
+		if err := e.be.RegWrite(emu.RegX0+emu.Reg(i), a); err != nil {
 			return 0, err
 		}
 	}
 	if err := e.be.RegWrite(emu.RegLR, sentinel); err != nil {
 		return 0, err
 	}
-	e.scCount = 0
 	if err := e.be.Start(addr, sentinel); err != nil {
 		return 0, fmt.Errorf("emu_start @0x%x: %w", addr, err)
 	}
-	// Start returns nil for ANY clean stop, not just "returned to the sentinel":
-	// a guest exit(), the runaway-syscall guard, a Hook calling Stop(), or the
-	// debugger quitting all land here. Without this check X0 is whatever happened
-	// to be live at the stop point and the caller gets a plausible wrong answer
-	// with err == nil.
 	if pc, err := e.be.RegRead(emu.RegPC); err == nil && pc != sentinel {
 		if e.kctx.Exited {
 			return 0, fmt.Errorf("call @0x%x: guest exited (code %d) before returning", addr, e.kctx.ExitCode)
@@ -586,7 +925,7 @@ func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
 	return e.be.RegRead(emu.RegX0)
 }
 
-// CallSymbol calls an exported function by name with up to 8 integer args.
+// CallSymbol calls an exported function by name (supports >8 integer args).
 func (e *Emulator) CallSymbol(name string, args ...uint64) (uint64, error) {
 	addr, ok := e.Sym(name)
 	if !ok {
@@ -597,7 +936,7 @@ func (e *Emulator) CallSymbol(name string, args ...uint64) (uint64, error) {
 
 // CallOffset calls a function at module base + offset — for non-exported entry
 // points located by reverse engineering (unidbg's module.callFunction(offset)).
-// A nil module means the main module (Config.SOPath).
+// A nil module means the main module (Config.SOPath or first LoadLibrary).
 func (e *Emulator) CallOffset(m *Module, offset uint64, args ...uint64) (uint64, error) {
 	if m == nil {
 		m = e.main
@@ -608,32 +947,34 @@ func (e *Emulator) CallOffset(m *Module, offset uint64, args ...uint64) (uint64,
 	return e.CallFunc(m.Base+offset, args...)
 }
 
-// RunThreads (the cooperative scheduler) and PendingThreads live in scheduler.go.
-
-// NearestSym maps a guest address to "module!symbol+0xNN" for diagnostics.
+// NearestSym maps a guest address to "module!symbol+0xNN" in O(log N) time
+// using both .dynsym and .symtab symbols.
 func (e *Emulator) NearestSym(addr uint64) string {
-	for _, m := range e.modules {
-		if addr < m.Base || addr >= m.Base+m.Img.LoadSpan {
-			continue
-		}
-		rel := addr - m.Base
-		bestName, bestOff := "", uint64(0)
-		for n, off := range m.Img.Exports {
-			if off <= rel && off >= bestOff {
-				bestName, bestOff = n, off
-			}
-		}
-		if bestName == "" {
-			return fmt.Sprintf("%s+0x%x", m.Name, rel)
-		}
-		return fmt.Sprintf("%s!%s+0x%x", m.Name, bestName, rel-bestOff)
+	m := e.ModuleAt(addr)
+	if m == nil {
+		return fmt.Sprintf("0x%x", addr)
 	}
-	return fmt.Sprintf("0x%x", addr)
+	rel := addr - m.Base
+	symName, symOff, ok := m.Img.ResolveAddr(rel)
+	if !ok || symName == "" {
+		return fmt.Sprintf("%s+0x%x", m.Name, rel)
+	}
+	return fmt.Sprintf("%s!%s+0x%x", m.Name, symName, rel-symOff)
 }
 
-// RunInit runs a module's DT_INIT then its init_array (in order), like the
-// dynamic linker. Stops at the first failure.
+// RunInit runs a module's DT_NEEDED dependencies' initializers first, then its
+// own DT_INIT and init_array (in order), matching the Android dynamic linker.
+// Idempotent: each module's initializers run at most once.
 func (e *Emulator) RunInit(m *Module) error {
+	if m == nil || m.inited {
+		return nil
+	}
+	m.inited = true
+	for _, dep := range m.deps {
+		if err := e.RunInit(dep); err != nil {
+			return err
+		}
+	}
 	if m.Img.Init != 0 {
 		if _, err := e.CallFunc(m.Base + m.Img.Init); err != nil {
 			return fmt.Errorf("%s DT_INIT: %w", m.Name, err)
@@ -644,6 +985,9 @@ func (e *Emulator) RunInit(m *Module) error {
 		return err
 	}
 	for i, addr := range ptrs {
+		if addr == 0 || addr == ^uint64(0) {
+			continue
+		}
 		if _, err := e.CallFunc(addr); err != nil {
 			return fmt.Errorf("%s init_array[%d] @0x%x: %w", m.Name, i, addr, err)
 		}
@@ -658,8 +1002,7 @@ func putU64(be emu.Backend, addr, val uint64) error {
 }
 
 // InitArrayPtrs reads the module's init_array function pointers from guest
-// memory AFTER relocation (on AArch64 the file section is zeros; RELATIVE
-// addends written by the linker hold the real, base-relative pointers).
+// memory AFTER relocation.
 func (e *Emulator) InitArrayPtrs(m *Module) ([]uint64, error) {
 	var ptrs []uint64
 	for i := 0; i < m.Img.InitArrayLen; i++ {
@@ -672,16 +1015,95 @@ func (e *Emulator) InitArrayPtrs(m *Module) ([]uint64, error) {
 	return ptrs, nil
 }
 
-// Close releases the backend.
+// formatMaps renders a realistic Linux /proc/self/maps reflecting every
+// currently mapped module segment, heap, mmap allocation, stack, and TLS block.
+func (e *Emulator) formatMaps() string {
+	type mapEntry struct {
+		lo, hi uint64
+		perms  string
+		off    uint64
+		label  string
+	}
+	var entries []mapEntry
+	for _, m := range e.modules {
+		gp := m.guestPath(e.cfg.ProcessName)
+		for _, s := range m.Img.Segments {
+			lo := m.Base + (s.Vaddr &^ 0xfff)
+			hi := m.Base + ((s.Vaddr + s.MemSz + 0xfff) &^ 0xfff)
+			off := s.Off &^ 0xfff
+			entries = append(entries, mapEntry{
+				lo:    lo,
+				hi:    hi,
+				perms: elfPermStr(s.Flags),
+				off:   off,
+				label: gp,
+			})
+		}
+	}
+	if e.kctx != nil {
+		if top := e.kctx.BrkTop(); top > kernel.BrkBase {
+			entries = append(entries, mapEntry{kernel.BrkBase, top, "rw-p", 0, "[heap]"})
+		}
+	}
+	entries = append(entries, mapEntry{stubBase, stubBase + stubSize, "rwxp", 0, "[anon:stubs]"})
+	for _, r := range e.mem.Regions() {
+		label := "[anon:" + r.Desc + "]"
+		if r.Desc == "" {
+			label = "[anon]"
+		}
+		entries = append(entries, mapEntry{r.Addr, r.Addr + r.Size, protPermStr(r.Prot), 0, label})
+	}
+	entries = append(entries,
+		mapEntry{stackBase, stackBase + stackSize, "rw-p", 0, "[stack]"},
+		mapEntry{tlsBase, tlsBase + tlsSize, "rw-p", 0, "[anon:tls]"},
+	)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].lo != entries[j].lo {
+			return entries[i].lo < entries[j].lo
+		}
+		return entries[i].hi < entries[j].hi
+	})
+	var b strings.Builder
+	for _, en := range entries {
+		fmt.Fprintf(&b, "%08x-%08x %s %08x 00:00 0          %s\n",
+			en.lo, en.hi, en.perms, en.off, en.label)
+	}
+	return b.String()
+}
+
+func elfPermStr(f elf.ProgFlag) string {
+	out := [4]byte{'-', '-', '-', 'p'}
+	if f&elf.PF_R != 0 {
+		out[0] = 'r'
+	}
+	if f&elf.PF_W != 0 {
+		out[1] = 'w'
+	}
+	if f&elf.PF_X != 0 {
+		out[2] = 'x'
+	}
+	return string(out[:])
+}
+
+func protPermStr(p int) string {
+	out := [4]byte{'-', '-', '-', 'p'}
+	if p&emu.ProtRead != 0 {
+		out[0] = 'r'
+	}
+	if p&emu.ProtWrite != 0 {
+		out[1] = 'w'
+	}
+	if p&emu.ProtExec != 0 {
+		out[2] = 'x'
+	}
+	return string(out[:])
+}
+
+// Close releases the backend and any suspended thread contexts.
 func (e *Emulator) Close() error {
 	if e.be == nil {
-		return nil // already closed
+		return nil
 	}
-	// Suspended fibers hold backend CPU contexts. Those are separate C
-	// allocations that uc_close does not own, and nothing finalizes them, so
-	// dropping the slice would leak one per parked guest thread. They must also
-	// be freed *before* the engine goes away — freeing a context afterwards
-	// dereferences a dead engine.
 	for _, f := range e.fibers {
 		if f.ctx != nil {
 			_ = f.ctx.Free()
@@ -690,15 +1112,10 @@ func (e *Emulator) Close() error {
 	}
 	e.fibers, e.curFiber = nil, nil
 	be := e.be
-	// Drop the reference first: every other method dispatches straight into C
-	// with no nil check there, so a use-after-Close would be an access violation
-	// with no Go stack. With e.be nil it is an ordinary error instead.
 	e.be = nil
 	return be.Close()
 }
 
-// errClosed is returned by operations attempted after Close.
 var errClosed = fmt.Errorf("emulator: closed")
 
-// closed reports whether Close has been called.
 func (e *Emulator) closed() bool { return e.be == nil }

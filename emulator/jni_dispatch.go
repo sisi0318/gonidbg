@@ -3,6 +3,7 @@ package emulator
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"unicode/utf16"
 
 	"github.com/sisi0318/gonidbg/dvm"
@@ -35,10 +36,6 @@ type fieldRef struct {
 // AAPCS64 __va_list:
 //
 //	struct { void* __stack; void* __gr_top; void* __vr_top; int __gr_offs; int __vr_offs; }
-//
-// GP args live at __gr_top + __gr_offs (offs negative, counting up to 0); once
-// exhausted they come from __stack. (MS.b's args are all GP, so FP/__vr is
-// unused here.)
 func (e *Emulator) decodeVaList(vaPtr uint64, n int) []uint64 {
 	hdr, err := e.be.MemRead(vaPtr, 32)
 	if err != nil {
@@ -68,20 +65,39 @@ func (e *Emulator) decodeVaList(vaPtr uint64, n int) []uint64 {
 // JNINativeInterface slot indices (0-based within the struct; first 4 reserved).
 const (
 	jniGetVersion            = 4
+	jniDefineClass           = 5
 	jniFindClass             = 6
+	jniFromReflectedMethod   = 7
+	jniFromReflectedField    = 8
+	jniToReflectedMethod     = 9
+	jniGetSuperclass         = 10
+	jniIsAssignableFrom      = 11
+	jniToReflectedField      = 12
+	jniThrow                 = 13
+	jniThrowNew              = 14
 	jniExceptionOccurred     = 15
 	jniExceptionDescribe     = 16
 	jniExceptionClear        = 17
+	jniFatalError            = 18
+	jniPushLocalFrame        = 19
+	jniPopLocalFrame         = 20
 	jniNewGlobalRef          = 21
 	jniDeleteGlobalRef       = 22
 	jniDeleteLocalRef        = 23
 	jniIsSameObject          = 24
 	jniNewLocalRef           = 25
+	jniEnsureLocalCapacity   = 26
+	jniAllocObject           = 27
 	jniGetObjectClass        = 31
+	jniIsInstanceOf          = 32
 	jniGetMethodID           = 33
 	jniGetFieldID            = 94
 	jniGetStaticMethodID     = 113
 	jniGetStaticFieldID      = 144
+	jniNewString             = 163
+	jniGetStringLength       = 164
+	jniGetStringChars        = 165
+	jniReleaseStringChars    = 166
 	jniNewStringUTF          = 167
 	jniGetStringUTFLength    = 168
 	jniGetStringUTFChars     = 169
@@ -90,84 +106,157 @@ const (
 	jniNewObjectArray        = 172
 	jniGetObjectArrayElement = 173
 	jniSetObjectArrayElement = 174
-	jniNewByteArray          = 176
-	jniGetByteArrayElements  = 184
-	jniRelByteArrayElements  = 192
-	jniGetByteArrayRegion    = 200
-	jniSetByteArrayRegion    = 208
 	jniRegisterNatives       = 215
+	jniUnregisterNatives     = 216
+	jniMonitorEnter          = 217
+	jniMonitorExit           = 218
 	jniGetJavaVM             = 219
+	jniGetStringRegion       = 220
+	jniGetStringUTFRegion    = 221
 	jniExceptionCheck        = 228
+	jniNewDirectByteBuffer   = 229
+	jniGetDirectBufferAddr   = 230
+	jniGetDirectBufferCap    = 231
+	jniGetObjectRefType      = 232
 )
 
 var jniNames = map[int]string{
-	4: "GetVersion", 6: "FindClass", 10: "GetSuperclass", 11: "IsAssignableFrom",
+	4: "GetVersion", 5: "DefineClass", 6: "FindClass",
+	7: "FromReflectedMethod", 8: "FromReflectedField", 9: "ToReflectedMethod",
+	10: "GetSuperclass", 11: "IsAssignableFrom", 12: "ToReflectedField",
 	13: "Throw", 14: "ThrowNew",
-	15: "ExceptionOccurred", 16: "ExceptionDescribe", 17: "ExceptionClear",
+	15: "ExceptionOccurred", 16: "ExceptionDescribe", 17: "ExceptionClear", 18: "FatalError",
 	19: "PushLocalFrame", 20: "PopLocalFrame", 21: "NewGlobalRef", 22: "DeleteGlobalRef",
 	23: "DeleteLocalRef", 24: "IsSameObject", 25: "NewLocalRef", 26: "EnsureLocalCapacity",
 	27: "AllocObject", 28: "NewObject", 29: "NewObjectV", 30: "NewObjectA",
 	31: "GetObjectClass", 32: "IsInstanceOf", 33: "GetMethodID",
-	34: "CallObjectMethod", 35: "CallObjectMethodV", 37: "CallBooleanMethod", 38: "CallBooleanMethodV",
-	49: "CallIntMethod", 50: "CallIntMethodV", 52: "CallLongMethod", 53: "CallLongMethodV",
-	61: "CallVoidMethod", 62: "CallVoidMethodV",
-	94: "GetFieldID", 113: "GetStaticMethodID", 114: "CallStaticObjectMethod",
-	115: "CallStaticObjectMethodV", 144: "GetStaticFieldID", 164: "GetStringLength",
-	165: "GetStringChars", 166: "ReleaseStringChars",
+	34: "CallObjectMethod", 35: "CallObjectMethodV", 36: "CallObjectMethodA",
+	37: "CallBooleanMethod", 38: "CallBooleanMethodV", 39: "CallBooleanMethodA",
+	40: "CallByteMethod", 41: "CallByteMethodV", 42: "CallByteMethodA",
+	43: "CallCharMethod", 44: "CallCharMethodV", 45: "CallCharMethodA",
+	46: "CallShortMethod", 47: "CallShortMethodV", 48: "CallShortMethodA",
+	49: "CallIntMethod", 50: "CallIntMethodV", 51: "CallIntMethodA",
+	52: "CallLongMethod", 53: "CallLongMethodV", 54: "CallLongMethodA",
+	55: "CallFloatMethod", 56: "CallFloatMethodV", 57: "CallFloatMethodA",
+	58: "CallDoubleMethod", 59: "CallDoubleMethodV", 60: "CallDoubleMethodA",
+	61: "CallVoidMethod", 62: "CallVoidMethodV", 63: "CallVoidMethodA",
+	94:  "GetFieldID",
+	113: "GetStaticMethodID",
+	114: "CallStaticObjectMethod", 115: "CallStaticObjectMethodV", 116: "CallStaticObjectMethodA",
+	117: "CallStaticBooleanMethod", 118: "CallStaticBooleanMethodV", 119: "CallStaticBooleanMethodA",
+	120: "CallStaticByteMethod", 121: "CallStaticByteMethodV", 122: "CallStaticByteMethodA",
+	123: "CallStaticCharMethod", 124: "CallStaticCharMethodV", 125: "CallStaticCharMethodA",
+	126: "CallStaticShortMethod", 127: "CallStaticShortMethodV", 128: "CallStaticShortMethodA",
+	129: "CallStaticIntMethod", 130: "CallStaticIntMethodV", 131: "CallStaticIntMethodA",
+	132: "CallStaticLongMethod", 133: "CallStaticLongMethodV", 134: "CallStaticLongMethodA",
+	135: "CallStaticFloatMethod", 136: "CallStaticFloatMethodV", 137: "CallStaticFloatMethodA",
+	138: "CallStaticDoubleMethod", 139: "CallStaticDoubleMethodV", 140: "CallStaticDoubleMethodA",
+	141: "CallStaticVoidMethod", 142: "CallStaticVoidMethodV", 143: "CallStaticVoidMethodA",
+	144: "GetStaticFieldID",
+	163: "NewString", 164: "GetStringLength", 165: "GetStringChars", 166: "ReleaseStringChars",
 	167: "NewStringUTF", 168: "GetStringUTFLength", 169: "GetStringUTFChars",
 	170: "ReleaseStringUTFChars", 171: "GetArrayLength",
 	172: "NewObjectArray", 173: "GetObjectArrayElement", 174: "SetObjectArrayElement",
-	176: "NewByteArray",
-	184: "GetByteArrayElements", 192: "ReleaseByteArrayElements", 200: "GetByteArrayRegion",
-	208: "SetByteArrayRegion", 215: "RegisterNatives", 217: "MonitorEnter", 218: "MonitorExit",
+	175: "NewBooleanArray", 176: "NewByteArray", 177: "NewCharArray", 178: "NewShortArray",
+	179: "NewIntArray", 180: "NewLongArray", 181: "NewFloatArray", 182: "NewDoubleArray",
+	183: "GetBooleanArrayElements", 184: "GetByteArrayElements", 185: "GetCharArrayElements", 186: "GetShortArrayElements",
+	187: "GetIntArrayElements", 188: "GetLongArrayElements", 189: "GetFloatArrayElements", 190: "GetDoubleArrayElements",
+	191: "ReleaseBooleanArrayElements", 192: "ReleaseByteArrayElements", 193: "ReleaseCharArrayElements", 194: "ReleaseShortArrayElements",
+	195: "ReleaseIntArrayElements", 196: "ReleaseLongArrayElements", 197: "ReleaseFloatArrayElements", 198: "ReleaseDoubleArrayElements",
+	199: "GetBooleanArrayRegion", 200: "GetByteArrayRegion", 201: "GetCharArrayRegion", 202: "GetShortArrayRegion",
+	203: "GetIntArrayRegion", 204: "GetLongArrayRegion", 205: "GetFloatArrayRegion", 206: "GetDoubleArrayRegion",
+	207: "SetBooleanArrayRegion", 208: "SetByteArrayRegion", 209: "SetCharArrayRegion", 210: "SetShortArrayRegion",
+	211: "SetIntArrayRegion", 212: "SetLongArrayRegion", 213: "SetFloatArrayRegion", 214: "SetDoubleArrayRegion",
+	215: "RegisterNatives", 216: "UnregisterNatives", 217: "MonitorEnter", 218: "MonitorExit",
 	219: "GetJavaVM", 220: "GetStringRegion", 221: "GetStringUTFRegion",
-	228: "ExceptionCheck", 232: "GetObjectRefType",
+	222: "GetPrimitiveArrayCritical", 223: "ReleasePrimitiveArrayCritical",
+	224: "GetStringCritical", 225: "ReleaseStringCritical",
+	226: "NewWeakGlobalRef", 227: "DeleteWeakGlobalRef",
+	228: "ExceptionCheck",
+	229: "NewDirectByteBuffer", 230: "GetDirectBufferAddress", 231: "GetDirectBufferCapacity",
+	232: "GetObjectRefType",
 }
+
+var jniFieldTypes = [9]string{"Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double"}
 
 func jniLabel(idx int) string {
 	if n := jniNames[idx]; n != "" {
 		return n
 	}
+	switch {
+	case idx >= 64 && idx <= 93:
+		t := (idx - 64) / 3
+		suf := [3]string{"", "V", "A"}[(idx-64)%3]
+		types := [10]string{"Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double", "Void"}
+		return "CallNonvirtual" + types[t] + "Method" + suf
+	case idx >= 95 && idx <= 103:
+		return "Get" + jniFieldTypes[idx-95] + "Field"
+	case idx >= 104 && idx <= 112:
+		return "Set" + jniFieldTypes[idx-104] + "Field"
+	case idx >= 145 && idx <= 153:
+		return "GetStatic" + jniFieldTypes[idx-145] + "Field"
+	case idx >= 154 && idx <= 162:
+		return "SetStatic" + jniFieldTypes[idx-154] + "Field"
+	}
 	return fmt.Sprintf("JNIEnv[%d]", idx)
 }
 
-// arg reads JNIEnv-call argument n (n=1 is the first real arg; X0 is JNIEnv*).
 func (e *Emulator) jarg(b emu.Backend, n int) uint64 {
-	regs := []emu.Reg{emu.RegX0, emu.RegX1, emu.RegX2, emu.RegX3, emu.RegX4, emu.RegX5, emu.RegX6, emu.RegX7}
-	v, _ := b.RegRead(regs[n])
+	v, _ := b.RegRead(emu.RegX0 + emu.Reg(n))
 	return v
 }
 
 // handleJNI dispatches a JNIEnv function call (by table index) to the dvm layer.
 func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 	ret := uint64(0)
-	detail := "" // extra context for the trace line (class/method names, args)
-	switch idx {
-	case jniGetVersion:
+	fpRet := false // true when result belongs in D0/S0 rather than X0 (AAPCS64)
+	detail := ""
+
+	switch {
+	case idx == jniGetVersion:
 		ret = 0x00010006 // JNI_VERSION_1_6
 
-	case jniFindClass:
-		name, _ := e.ReadCStr(e.jarg(b, 1))
+	case idx == jniDefineClass, idx == jniFindClass:
+		nameArg := 1
+		if idx == jniDefineClass {
+			nameArg = 1
+		}
+		name, _ := e.ReadCStr(e.jarg(b, nameArg))
 		if e.classAllowed(name) {
 			ret = uint64(e.classRef(name))
 		} else {
-			// A filtered class is "not found" — per JNI that means a pending
-			// NoClassDefFoundError. unidbg's addFilterFoundClass works this way.
 			e.pendingExc = true
 		}
 		detail = fmt.Sprintf("%q", name)
 
-	case jniGetObjectClass:
+	case idx == jniFromReflectedMethod:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			if m, ok := o.Value.(*dvm.Method); ok {
+				ret = uint64(m.ID)
+			}
+		}
+	case idx == jniFromReflectedField:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			if f, ok := o.Value.(*dvm.Field); ok {
+				ret = uint64(f.ID)
+			}
+		}
+	case idx == jniToReflectedMethod:
+		if mr := e.methods[dvm.Ref(int32(e.jarg(b, 2)))]; mr != nil {
+			ret = uint64(e.vm.NewObject(e.vm.ResolveClass("java/lang/reflect/Method"), mr.m))
+		}
+	case idx == jniToReflectedField:
+		if fr := e.fields[dvm.Ref(int32(e.jarg(b, 2)))]; fr != nil {
+			ret = uint64(e.vm.NewObject(e.vm.ResolveClass("java/lang/reflect/Field"), fr.f))
+		}
+
+	case idx == jniGetObjectClass:
 		o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))
 		if o != nil && o.Class != nil {
 			ret = uint64(e.classRef(o.Class.Name))
 		}
 
-	case 10: // GetSuperclass
-		// Walk the real Super chain that LoadDex populates; only fall back to
-		// Object when a class has no recorded superclass. Returning Object for
-		// everything makes an ancestry walk terminate after one hop, so an
-		// integrity check looking for a specific ancestor never finds it.
+	case idx == jniGetSuperclass:
 		if cls := e.derefClass(e.jarg(b, 1)); cls != nil {
 			switch {
 			case cls.Super != nil:
@@ -177,11 +266,11 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			}
 		}
 
-	case 11: // IsAssignableFrom(sub, sup)
+	case idx == jniIsAssignableFrom:
 		if isAssignable(e.derefClass(e.jarg(b, 1)), e.derefClass(e.jarg(b, 2))) {
 			ret = 1
 		}
-	case 32: // IsInstanceOf(obj, clazz) — NULL is an instance of anything, per JNI
+	case idx == jniIsInstanceOf:
 		o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))
 		if o == nil {
 			ret = 1
@@ -189,7 +278,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			ret = 1
 		}
 
-	case jniGetMethodID, jniGetStaticMethodID:
+	case idx == jniGetMethodID, idx == jniGetStaticMethodID:
 		cls := e.derefClass(e.jarg(b, 1))
 		name, _ := e.ReadCStr(e.jarg(b, 2))
 		sig, _ := e.ReadCStr(e.jarg(b, 3))
@@ -200,67 +289,47 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			detail = fmt.Sprintf("%s.%s%s", cls.Name, name, sig)
 		}
 
-	case 114, 115, 116: // CallStaticObjectMethod[V/A]
-		ret, detail = e.callStatic(b, modeOf(idx, 114))
-	case 129, 130, 131: // CallStaticIntMethod[V/A]
-		if cls, sig, va := e.callStaticInfo(b, modeOf(idx, 129)); cls != nil {
-			ret = uint64(uint32(e.vm.Jni().CallStaticIntMethodV(e.vm, cls, sig, va)))
-			detail = sig
-		}
-	case 141, 142, 143: // CallStaticVoidMethod[V/A]
-		if cls, sig, va := e.callStaticInfo(b, modeOf(idx, 141)); cls != nil {
-			e.vm.Jni().CallStaticVoidMethodV(e.vm, cls, sig, va)
+	// Instance Call<Type>Method[V/A] (slots 34..63)
+	case idx >= 34 && idx <= 63:
+		kind := (idx - 34) / 3
+		mode := callMode((idx - 34) % 3)
+		if obj, sig, va := e.callInstanceInfo(b, mode, false); obj != nil {
+			ret, fpRet = e.dispatchInstanceCall(obj, sig, va, kind)
 			detail = sig
 		}
 
-	case 34, 35, 36: // CallObjectMethod[V/A] (instance)
-		if obj, sig, va := e.callInstanceInfo(b, modeOf(idx, 34)); obj != nil {
-			if o := e.vm.Jni().CallObjectMethodV(e.vm, obj, sig, va); o != nil {
-				ret = uint64(e.vm.Box(o))
-			}
+	// Nonvirtual CallNonvirtual<Type>Method[V/A] (slots 64..93)
+	case idx >= 64 && idx <= 93:
+		kind := (idx - 64) / 3
+		mode := callMode((idx - 64) % 3)
+		if obj, sig, va := e.callInstanceInfo(b, mode, true); obj != nil {
+			ret, fpRet = e.dispatchInstanceCall(obj, sig, va, kind)
 			detail = sig
 		}
 
-	case 37, 38, 39: // CallBooleanMethod[V/A] (instance)
-		if obj, sig, va := e.callInstanceInfo(b, modeOf(idx, 37)); obj != nil {
-			if e.vm.Jni().CallBooleanMethodV(e.vm, obj, sig, va) {
-				ret = 1
-			}
-			detail = sig
-		}
-	case 49, 50, 51: // CallIntMethod[V/A] (instance)
-		if obj, sig, va := e.callInstanceInfo(b, modeOf(idx, 49)); obj != nil {
-			ret = uint64(uint32(e.vm.Jni().CallIntMethodV(e.vm, obj, sig, va)))
-			detail = sig
-		}
-	case 52, 53, 54: // CallLongMethod[V/A] (instance)
-		if obj, sig, va := e.callInstanceInfo(b, modeOf(idx, 52)); obj != nil {
-			ret = uint64(e.vm.Jni().CallLongMethodV(e.vm, obj, sig, va))
-			detail = sig
-		}
-	case 61, 62, 63: // CallVoidMethod[V/A] (instance)
-		if obj, sig, va := e.callInstanceInfo(b, modeOf(idx, 61)); obj != nil {
-			e.vm.Jni().CallVoidMethodV(e.vm, obj, sig, va)
+	// Static CallStatic<Type>Method[V/A] (slots 114..143)
+	case idx >= 114 && idx <= 143:
+		kind := (idx - 114) / 3
+		mode := callMode((idx - 114) % 3)
+		if cls, sig, va := e.callStaticInfo(b, mode); cls != nil {
+			ret, fpRet = e.dispatchStaticCall(cls, sig, va, kind)
 			detail = sig
 		}
 
-	case 19, 26: // PushLocalFrame, EnsureLocalCapacity -> JNI_OK
+	case idx == jniPushLocalFrame, idx == jniEnsureLocalCapacity:
 		ret = 0
-	case 20: // PopLocalFrame(result) -> the result, migrated to the outer frame
-		// There are no real local frames here, so the handle survives as-is.
-		// Returning 0 instead loses the value in the standard glue idiom
-		// `return env->PopLocalFrame(build_result(env));`.
+	case idx == jniPopLocalFrame:
 		ret = e.jarg(b, 1)
-	case 27: // AllocObject(clazz) -> uninitialised instance
+	case idx == jniAllocObject:
 		if cls := e.derefClass(e.jarg(b, 1)); cls != nil {
 			ret = uint64(e.vm.NewObject(cls, nil))
 		}
-	case 232: // GetObjectRefType -> JNILocalRefType
-		ret = 1
+	case idx == jniGetObjectRefType:
+		if e.jarg(b, 1) != 0 {
+			ret = 1 // JNILocalRefType
+		}
 
-	case jniGetFieldID, jniGetStaticFieldID:
-		// Intern a real field id keyed to (class, name, sig) so the field
-		// getters/setters below can rebuild the "Class->name:Sig" lookup string.
+	case idx == jniGetFieldID, idx == jniGetStaticFieldID:
 		cls := e.derefClass(e.jarg(b, 1))
 		name, _ := e.ReadCStr(e.jarg(b, 2))
 		sig, _ := e.ReadCStr(e.jarg(b, 3))
@@ -271,35 +340,47 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			detail = fmt.Sprintf("%s.%s:%s", cls.Name, name, sig)
 		}
 
-	// Instance fields. The nine JNI types are laid out contiguously — Object,
-	// Boolean, Byte, Char, Short, Int, Long, Float, Double — as getters at
-	// 95..103 and setters at 104..112, so one arm covers all of them. Only
-	// Object/Int used to be implemented; everything else fell through to the
-	// default and returned 0, which breaks the native-peer idiom (SetLongField
-	// then GetLongField) with a NULL dereference far from the cause.
-	case 95, 96, 97, 98, 99, 100, 101, 102, 103:
+	// Instance field getters (95..103) and setters (104..112).
+	case idx >= 95 && idx <= 103:
+		kind := idx - 95
 		if obj, sig := e.fieldInfo(b); obj != nil {
-			ret, detail = e.getField(obj, sig, idx-95), sig
+			ret, detail = e.getField(obj, sig, kind), sig
+			fpRet = kind == fkFloat || kind == fkDouble
 		}
-	case 104, 105, 106, 107, 108, 109, 110, 111, 112:
+	case idx >= 104 && idx <= 112:
+		kind := idx - 104
 		if obj, sig := e.fieldInfo(b); obj != nil {
-			e.setField(obj, sig, idx-104, e.jarg(b, 3))
-			detail = sig
-		}
-	// Static fields: getters 145..153, setters 154..162, same type order.
-	case 145, 146, 147, 148, 149, 150, 151, 152, 153:
-		if cls, sig := e.staticFieldInfo(b); sig != "" {
-			ret, detail = e.getStaticField(cls, sig, idx-145), sig
-		}
-	case 154, 155, 156, 157, 158, 159, 160, 161, 162:
-		if _, sig := e.staticFieldInfo(b); sig != "" {
-			e.staticFields[sig] = e.jarg(b, 3)
+			var val uint64
+			if kind == fkFloat || kind == fkDouble {
+				val, _ = b.RegRead(emu.RegD0) // AAPCS64: first FP param in S0/D0
+			} else {
+				val = e.jarg(b, 3)
+			}
+			e.setField(obj, sig, kind, val)
 			detail = sig
 		}
 
-	case jniRegisterNatives:
-		// (clazz, JNINativeMethod* methods, jint count). Record name+sig->fnPtr
-		// so we can invoke registered natives (e.g. y2.a for warmup).
+	// Static field getters (145..153) and setters (154..162).
+	case idx >= 145 && idx <= 153:
+		kind := idx - 145
+		if cls, sig := e.staticFieldInfo(b); sig != "" {
+			ret, detail = e.getStaticField(cls, sig, kind), sig
+			fpRet = kind == fkFloat || kind == fkDouble
+		}
+	case idx >= 154 && idx <= 162:
+		kind := idx - 154
+		if cls, sig := e.staticFieldInfo(b); sig != "" {
+			var val uint64
+			if kind == fkFloat || kind == fkDouble {
+				val, _ = b.RegRead(emu.RegD0)
+			} else {
+				val = e.jarg(b, 3)
+			}
+			e.setStaticField(cls, sig, kind, val)
+			detail = sig
+		}
+
+	case idx == jniRegisterNatives:
 		cls := e.derefClass(e.jarg(b, 1))
 		methods := e.jarg(b, 2)
 		count := e.jarg(b, 3)
@@ -313,9 +394,6 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			count = uint64(n)
 		}
 		for i := uint64(0); i < count; i++ {
-			// MemRead returns (nil, err) on a fault; indexing that panics the
-			// host. A bogus count, or a table ending at a mapping boundary, is
-			// entirely guest-controlled, so stop rather than crash.
 			ent, err := b.MemRead(methods+i*24, 24)
 			if err != nil || len(ent) < 24 {
 				if e.cfg.Verbose {
@@ -337,118 +415,25 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			key := clsName + "." + name + sig
 			e.natives[key] = fnPtr
 			if e.cfg.Verbose {
-				fmt.Printf("[JNI]   register %s -> 0x%x\n", key, fnPtr)
+				fmt.Printf("[JNI]   register %s -> 0x%x (%s)\n", key, fnPtr, e.NearestSym(fnPtr))
 			}
 		}
 		detail = fmt.Sprintf("%s count=%d", clsName, count)
 		ret = 0
 
-	case jniNewStringUTF:
-		s, _ := e.ReadCStr(e.jarg(b, 1))
-		ret = uint64(dvm.NewString(e.vm, s))
-
-	case 164: // GetStringLength -> UTF-16 code units, not runes
-		// A supplementary character is one rune but *two* UTF-16 units. Counting
-		// runes under-reports, and the guest then sizes its jchar buffer from
-		// this value before calling GetStringRegion.
-		ret = uint64(len(utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))))
-	case jniGetStringUTFLength:
-		ret = uint64(len(e.gstr(e.jarg(b, 1))))
-	case jniGetStringUTFChars: // (jstring, jboolean* isCopy) -> char*
-		s := e.gstr(e.jarg(b, 1))
-		ret = e.WriteScratch(append([]byte(s), 0))
-		if cp := e.jarg(b, 2); cp != 0 {
-			_ = e.be.MemWrite(cp, []byte{1})
+	case idx == jniUnregisterNatives:
+		if cls := e.derefClass(e.jarg(b, 1)); cls != nil {
+			prefix := cls.Name + "."
+			for k := range e.natives {
+				if len(k) > len(prefix) && k[:len(prefix)] == prefix {
+					delete(e.natives, k)
+				}
+			}
 		}
-	case jniReleaseStringUTFChrs:
 		ret = 0
 
-	case jniGetArrayLength:
-		o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))
-		if o != nil {
-			switch v := o.Value.(type) {
-			case []byte:
-				ret = uint64(len(v))
-			case []*dvm.Object:
-				ret = uint64(len(v))
-			case []dvm.Ref:
-				ret = uint64(len(v))
-			}
-		}
-
-	case jniNewObjectArray: // (jsize len, jclass elem, jobject init) -> jobjectArray
-		n := jsize(e.jarg(b, 1))
-		initRef := dvm.Ref(int32(e.jarg(b, 3)))
-		arr := make([]dvm.Ref, n)
-		for i := range arr {
-			arr[i] = initRef
-		}
-		ret = uint64(e.vm.NewObject(e.vm.ResolveClass("[Ljava/lang/Object;"), arr))
-	case jniGetObjectArrayElement: // (jobjectArray, jsize idx) -> jobject
-		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
-			if a, ok := o.Value.([]dvm.Ref); ok {
-				if i := int(int32(e.jarg(b, 2))); i >= 0 && i < len(a) {
-					ret = uint64(a[i])
-				}
-			}
-		}
-	case jniSetObjectArrayElement: // (jobjectArray, jsize idx, jobject val)
-		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
-			if a, ok := o.Value.([]dvm.Ref); ok {
-				if i := int(int32(e.jarg(b, 2))); i >= 0 && i < len(a) {
-					a[i] = dvm.Ref(int32(e.jarg(b, 3)))
-				}
-			}
-		}
-	case jniNewByteArray:
-		// jsize is a signed 32-bit count. Feeding the raw register to make()
-		// turns NewByteArray(env, -1) into a 4 GiB allocation or an unrecoverable
-		// makeslice panic. NewObjectArray already clamped; this didn't.
-		ret = uint64(dvm.NewByteArray(e.vm, make([]byte, jsize(e.jarg(b, 1)))))
-	case jniGetByteArrayElements: // (jarray, jboolean* isCopy) -> jbyte*
-		data := e.gbytes(e.jarg(b, 1))
-		p := e.WriteScratch(data)
-		e.arrayPins[p] = dvm.Ref(int32(e.jarg(b, 1)))
-		ret = p
-		if cp := e.jarg(b, 2); cp != 0 {
-			_ = e.be.MemWrite(cp, []byte{1})
-		}
-	case jniRelByteArrayElements: // (jarray, jbyte* elems, jint mode) — copy back unless JNI_ABORT
-		arr, ptr, mode := e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3)
-		if mode != 2 { // 2 = JNI_ABORT
-			if o := e.vm.Deref(dvm.Ref(int32(arr))); o != nil {
-				if bs, ok := o.Value.([]byte); ok {
-					if d, err := e.be.MemRead(ptr, uint64(len(bs))); err == nil {
-						copy(bs, d)
-					}
-				}
-			}
-		}
-		delete(e.arrayPins, ptr)
-	case jniGetByteArrayRegion: // (jarray, start, len, buf)
-		data := e.gbytes(e.jarg(b, 1))
-		if s, end, ok := jregion(e.jarg(b, 2), e.jarg(b, 3), len(data)); ok {
-			_ = e.be.MemWrite(e.jarg(b, 4), data[s:end])
-		}
-	case jniSetByteArrayRegion: // (jarray, start, len, buf)
-		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
-			if bs, isB := o.Value.([]byte); isB {
-				if s, end, ok := jregion(e.jarg(b, 2), e.jarg(b, 3), len(bs)); ok {
-					if d, err := e.be.MemRead(e.jarg(b, 4), uint64(end-s)); err == nil {
-						copy(bs[s:end], d)
-					}
-				}
-			}
-		}
-
-	case jniNewGlobalRef, jniNewLocalRef, 226: // ...and NewWeakGlobalRef
-		ret = e.jarg(b, 1) // same handle
-
-	case 163: // NewString(const jchar* unicode, jsize len) -> jstring
-		n := int(int32(e.jarg(b, 2)))
-		if n < 0 {
-			n = 0
-		}
+	case idx == jniNewString:
+		n := jsize(e.jarg(b, 2))
 		s := ""
 		if raw, err := e.be.MemRead(e.jarg(b, 1), uint64(n)*2); err == nil {
 			u := make([]uint16, n)
@@ -459,58 +444,136 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 		}
 		ret = uint64(dvm.NewString(e.vm, s))
 
-	// Get/ReleasePrimitiveArrayCritical and Get/ReleaseStringCritical. These are
-	// the *preferred* zero-copy paths in crypto/hashing natives, and falling
-	// through to the default handed the guest a NULL it dereferenced
-	// immediately. Same copy-in/copy-out shape as the byte-array variants.
-	case 222: // GetPrimitiveArrayCritical(array, isCopy*) -> void*
-		data := e.gbytes(e.jarg(b, 1))
-		p := e.WriteScratch(data)
-		e.arrayPins[p] = dvm.Ref(int32(e.jarg(b, 1)))
-		ret = p
+	case idx == jniNewStringUTF:
+		s, _ := e.ReadCStr(e.jarg(b, 1))
+		ret = uint64(dvm.NewString(e.vm, s))
+
+	case idx == jniGetStringLength:
+		ret = uint64(len(utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))))
+	case idx == jniGetStringUTFLength:
+		ret = uint64(len(e.gstr(e.jarg(b, 1))))
+	case idx == jniGetStringUTFChars:
+		s := e.gstr(e.jarg(b, 1))
+		ret = e.WriteScratch(append([]byte(s), 0))
+		e.jniScratch[ret] = true
 		if cp := e.jarg(b, 2); cp != 0 {
-			_ = e.be.MemWrite(cp, []byte{0}) // not a copy, as far as the guest knows
+			_ = e.be.MemWrite(cp, []byte{1})
 		}
-	case 223: // ReleasePrimitiveArrayCritical(array, carray, mode)
-		arr, ptr, mode := e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3)
-		if mode != 2 { // 2 = JNI_ABORT
-			if o := e.vm.Deref(dvm.Ref(int32(arr))); o != nil {
-				if bs, ok := o.Value.([]byte); ok {
-					if d, err := e.be.MemRead(ptr, uint64(len(bs))); err == nil {
-						copy(bs, d)
-					}
-				}
-			}
+	case idx == jniReleaseStringUTFChrs, idx == jniReleaseStringChars, idx == 225, idx == 227:
+		if cptr := e.jarg(b, 2); cptr != 0 && e.jniScratch[cptr] {
+			delete(e.jniScratch, cptr)
+			e.Free(cptr)
 		}
-		delete(e.arrayPins, ptr)
-	case 224: // GetStringCritical(str, isCopy*) -> const jchar*
+		ret = 0
+	case idx == jniGetStringChars:
 		ret = e.WriteScratch(append(utf16le(e.gstr(e.jarg(b, 1))), 0, 0))
+		e.jniScratch[ret] = true
+		if cp := e.jarg(b, 2); cp != 0 {
+			_ = e.be.MemWrite(cp, []byte{1})
+		}
+	case idx == 224: // GetStringCritical
+		ret = e.WriteScratch(append(utf16le(e.gstr(e.jarg(b, 1))), 0, 0))
+		e.jniScratch[ret] = true
 		if cp := e.jarg(b, 2); cp != 0 {
 			_ = e.be.MemWrite(cp, []byte{0})
 		}
-	case 225, 227: // ReleaseStringCritical, DeleteWeakGlobalRef
+	case idx == jniGetStringRegion:
+		u := utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))
+		if s, end, ok := jregion(e.jarg(b, 2), e.jarg(b, 3), len(u)); ok {
+			out := make([]byte, (end-s)*2)
+			for i, c := range u[s:end] {
+				binary.LittleEndian.PutUint16(out[i*2:], c)
+			}
+			_ = e.be.MemWrite(e.jarg(b, 4), out)
+		}
+	case idx == jniGetStringUTFRegion:
+		u := utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))
+		if s, end, ok := jregion(e.jarg(b, 2), e.jarg(b, 3), len(u)); ok {
+			_ = e.be.MemWrite(e.jarg(b, 4), append([]byte(string(utf16.Decode(u[s:end]))), 0))
+		}
+
+	case idx == jniGetArrayLength:
+		ret = uint64(arrayLength(e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))))
+
+	case idx == jniNewObjectArray:
+		n := jsize(e.jarg(b, 1))
+		initRef := dvm.Ref(int32(e.jarg(b, 3)))
+		arr := make([]dvm.Ref, n)
+		for i := range arr {
+			arr[i] = initRef
+		}
+		ret = uint64(e.vm.NewObject(e.vm.ResolveClass("[Ljava/lang/Object;"), arr))
+	case idx == jniGetObjectArrayElement:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			i := int(int32(e.jarg(b, 2)))
+			switch a := o.Value.(type) {
+			case []dvm.Ref:
+				if i >= 0 && i < len(a) {
+					ret = uint64(a[i])
+				}
+			case []*dvm.Object:
+				if i >= 0 && i < len(a) && a[i] != nil {
+					ret = uint64(e.vm.Box(a[i]))
+				}
+			}
+		}
+	case idx == jniSetObjectArrayElement:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			i := int(int32(e.jarg(b, 2)))
+			valRef := dvm.Ref(int32(e.jarg(b, 3)))
+			switch a := o.Value.(type) {
+			case []dvm.Ref:
+				if i >= 0 && i < len(a) {
+					a[i] = valRef
+				}
+			case []*dvm.Object:
+				if i >= 0 && i < len(a) {
+					a[i] = e.vm.Deref(valRef)
+				}
+			}
+		}
+
+	// All 8 primitive array types: Boolean(0), Byte(1), Char(2), Short(3), Int(4), Long(5), Float(6), Double(7)
+	case idx >= 175 && idx <= 182: // New<Primitive>Array
+		ret = uint64(e.newPrimArray(idx-175, jsize(e.jarg(b, 1))))
+	case idx >= 183 && idx <= 190: // Get<Primitive>ArrayElements
+		ret = e.pinPrimArray(e.jarg(b, 1), e.jarg(b, 2), true)
+	case idx >= 191 && idx <= 198: // Release<Primitive>ArrayElements
+		e.unpinPrimArray(e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3))
+	case idx >= 199 && idx <= 206: // Get<Primitive>ArrayRegion
+		e.getPrimArrayRegion(e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3), e.jarg(b, 4))
+	case idx >= 207 && idx <= 214: // Set<Primitive>ArrayRegion
+		e.setPrimArrayRegion(e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3), e.jarg(b, 4))
+	case idx == 222: // GetPrimitiveArrayCritical
+		ret = e.pinPrimArray(e.jarg(b, 1), e.jarg(b, 2), false)
+	case idx == 223: // ReleasePrimitiveArrayCritical
+		e.unpinPrimArray(e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3))
+
+	case idx == jniNewGlobalRef, idx == jniNewLocalRef, idx == 226:
+		ret = e.jarg(b, 1)
+	case idx == jniDeleteGlobalRef, idx == jniDeleteLocalRef:
 		ret = 0
 
-	case 13, 14: // Throw, ThrowNew -> record a pending exception
+	case idx == jniThrow, idx == jniThrowNew:
 		e.pendingExc = true
 		detail = "(pending exception set)"
-	case jniExceptionCheck: // jboolean
+	case idx == jniExceptionCheck, idx == jniExceptionOccurred:
 		if e.pendingExc {
 			ret = 1
 		}
-	case jniExceptionOccurred: // jthrowable (non-null handle if pending)
-		if e.pendingExc {
-			ret = 1
-		}
-	case jniExceptionClear, jniExceptionDescribe:
+	case idx == jniExceptionClear, idx == jniExceptionDescribe:
 		e.pendingExc = false
-	case jniDeleteGlobalRef, jniDeleteLocalRef:
-		ret = 0
+	case idx == jniFatalError:
+		msg, _ := e.ReadCStr(e.jarg(b, 1))
+		detail = fmt.Sprintf("FATAL: %q", msg)
+		e.kctx.Exited = true
+		e.kctx.ExitCode = 1
+		_ = b.Stop()
 
-	case 28, 29, 30: // NewObject[V/A](clazz, methodID, ...) -> Jni.NewObjectV, else fresh boxed object
+	case idx == 28, idx == 29, idx == 30: // NewObject[V/A]
 		if cls := e.derefClass(e.jarg(b, 1)); cls != nil {
 			sig := cls.Name + "-><init>"
-			args := make([]uint64, 8)
+			var args []uint64
 			if mr := e.methods[dvm.Ref(int32(e.jarg(b, 2)))]; mr != nil {
 				sig = cls.Name + "->" + mr.m.Name + mr.m.Sig
 				args = e.callArgs(b, modeOf(idx, 28), 3)
@@ -523,86 +586,403 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			detail = sig
 		}
 
-	case 217, 218: // MonitorEnter / MonitorExit
+	case idx == jniMonitorEnter, idx == jniMonitorExit:
 		ret = 0
 
-	case 165: // GetStringChars (jstring, isCopy*) -> jchar* (UTF-16LE)
-		ret = e.WriteScratch(append(utf16le(e.gstr(e.jarg(b, 1))), 0, 0))
-		if cp := e.jarg(b, 2); cp != 0 {
-			_ = e.be.MemWrite(cp, []byte{1})
-		}
-	case 166: // ReleaseStringChars
-		ret = 0
-	// GetString[UTF]Region index in UTF-16 code units, per the JNI spec — not in
-	// runes. Indexing runes and then re-encoding emitted two units for each
-	// supplementary character, writing 2 bytes past a buffer the guest had sized
-	// from GetStringLength and corrupting its heap header.
-	case 220: // GetStringRegion(str, start, len, buf) -> UTF-16LE into buf
-		u := utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))
-		if s, end, ok := jregion(e.jarg(b, 2), e.jarg(b, 3), len(u)); ok {
-			out := make([]byte, (end-s)*2)
-			for i, c := range u[s:end] {
-				binary.LittleEndian.PutUint16(out[i*2:], c)
-			}
-			_ = e.be.MemWrite(e.jarg(b, 4), out)
-		}
-	case 221: // GetStringUTFRegion(str, start, len, buf) -> UTF-8 into buf
-		u := utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))
-		if s, end, ok := jregion(e.jarg(b, 2), e.jarg(b, 3), len(u)); ok {
-			_ = e.be.MemWrite(e.jarg(b, 4), append([]byte(string(utf16.Decode(u[s:end]))), 0))
-		}
-
-	case jniGetJavaVM:
-		// (JNIEnv*, JavaVM** out) -> *out = javaVM, return 0
+	case idx == jniGetJavaVM:
 		_ = putU64(b, e.jarg(b, 1), e.javaVM)
 		ret = 0
 
-	case jniIsSameObject:
-		// Compare identity, not handle: Box mints a fresh handle every time the
-		// same *Object comes back from a Jni handler, so a tamper check that
-		// caches a jobject and re-fetches it would otherwise always see "these
-		// differ" and take its environment-was-swapped branch.
+	case idx == jniIsSameObject:
 		a, c := e.jarg(b, 1), e.jarg(b, 2)
 		oa, oc := e.vm.Deref(dvm.Ref(int32(a))), e.vm.Deref(dvm.Ref(int32(c)))
 		if a == c || (oa != nil && oa == oc) {
 			ret = 1
 		}
 
+	// NIO Direct ByteBuffers
+	case idx == jniNewDirectByteBuffer:
+		addr, capVal := e.jarg(b, 1), int64(e.jarg(b, 2))
+		ret = uint64(dvm.NewDirectByteBuffer(e.vm, addr, capVal))
+		detail = fmt.Sprintf("addr=0x%x cap=%d", addr, capVal)
+	case idx == jniGetDirectBufferAddr:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			if db, ok := o.Value.(dvm.DirectBuffer); ok {
+				ret = db.Addr
+			}
+		}
+	case idx == jniGetDirectBufferCap:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			if db, ok := o.Value.(dvm.DirectBuffer); ok {
+				ret = uint64(db.Capacity)
+			} else {
+				ret = ^uint64(0) // -1 per JNI spec for non-direct buffer
+			}
+		} else {
+			ret = ^uint64(0)
+		}
+
 	default:
 		detail = "(unhandled)"
 		ret = 0
 	}
-	if e.cfg.Verbose { // one line per JNI call — the complete JNI trace
+
+	if e.cfg.Verbose {
 		if detail != "" {
-			fmt.Printf("[JNI] %-24s %s -> 0x%x\n", jniLabel(idx), detail, ret)
+			fmt.Printf("[JNI] %-28s %s -> 0x%x\n", jniLabel(idx), detail, ret)
 		} else {
-			fmt.Printf("[JNI] %-24s -> 0x%x\n", jniLabel(idx), ret)
+			fmt.Printf("[JNI] %-28s -> 0x%x\n", jniLabel(idx), ret)
 		}
 	}
-	_ = b.RegWrite(emu.RegX0, ret)
+	if e.cfg.JNITrace != nil {
+		e.writeJNITrace(idx, detail, ret, fpRet)
+	}
+	if fpRet {
+		_ = b.RegWrite(emu.RegD0, ret)
+	} else {
+		_ = b.RegWrite(emu.RegX0, ret)
+	}
 }
 
-// callStatic handles CallStaticObjectMethod[V] by dispatching to the Jni
-// handler (your dvm.Jni), then boxing the returned object as a guest handle.
-// Returns the result handle and a trace detail string.
-func (e *Emulator) callStatic(b emu.Backend, mode callMode) (uint64, string) {
-	cls, sig, va := e.callStaticInfo(b, mode)
-	if cls == nil {
-		return 0, "<unknown methodID>"
+func (e *Emulator) writeJNITrace(idx int, detail string, ret uint64, fpRet bool) {
+	retFmt := fmt.Sprintf("0x%x", ret)
+	if fpRet {
+		switch idx {
+		case 55, 56, 57, 81, 82, 83, 102, 135, 136, 137, 152: // float returns
+			retFmt = fmt.Sprintf("%g (S0)", math.Float32frombits(uint32(ret)))
+		default:
+			retFmt = fmt.Sprintf("%g (D0)", math.Float64frombits(ret))
+		}
+	} else if ret != 0 && jniReturnsRef(idx) {
+		if o := e.vm.Deref(dvm.Ref(int32(ret))); o != nil {
+			switch v := o.Value.(type) {
+			case string:
+				preview := v
+				if len(preview) > 64 {
+					preview = preview[:64] + "..."
+				}
+				retFmt = fmt.Sprintf("ref=0x%x %q", ret, preview)
+			case []byte:
+				retFmt = fmt.Sprintf("ref=0x%x byte[%d]", ret, len(v))
+			default:
+				if o.Class != nil {
+					retFmt = fmt.Sprintf("ref=0x%x <%s>", ret, o.Class.Name)
+				}
+			}
+		}
 	}
-	obj := e.vm.Jni().CallStaticObjectMethodV(e.vm, cls, sig, va)
-	if obj == nil {
-		return 0, sig
+	if detail != "" {
+		fmt.Fprintf(e.cfg.JNITrace, "[jni] %-28s %s -> %s\n", jniLabel(idx), detail, retFmt)
+	} else {
+		fmt.Fprintf(e.cfg.JNITrace, "[jni] %-28s -> %s\n", jniLabel(idx), retFmt)
 	}
-	return uint64(e.vm.Box(obj)), sig
 }
 
-// callMode says how a Call<Type>Method variant passes its arguments. The three
-// forms always occupy consecutive JNIEnv slots: plain (registers), V (a
-// va_list*), A (a jvalue[]). The A forms used to be lumped in with the plain
-// ones, so the jvalue pointer itself was decoded as the first argument and the
-// rest came from stale callee registers — a handler then ran on garbage and
-// returned a plausible, wrong answer with nothing logged.
+func jniReturnsRef(idx int) bool {
+	switch {
+	case idx == jniFindClass, idx == jniGetSuperclass, idx == jniAllocObject,
+		idx == 28, idx == 29, idx == 30, idx == jniGetObjectClass,
+		idx == 34, idx == 35, idx == 36, idx == 64, idx == 65, idx == 66,
+		idx == 95, idx == 114, idx == 115, idx == 116, idx == 145,
+		idx == jniNewString, idx == jniNewStringUTF, idx == jniNewObjectArray,
+		idx == jniGetObjectArrayElement, idx >= 175 && idx <= 182,
+		idx == jniNewDirectByteBuffer:
+		return true
+	}
+	return false
+}
+
+// JNI Call<Type>Method type indices (0..9).
+const (
+	ckObject = iota
+	ckBoolean
+	ckByte
+	ckChar
+	ckShort
+	ckInt
+	ckLong
+	ckFloat
+	ckDouble
+	ckVoid
+)
+
+func (e *Emulator) dispatchInstanceCall(obj *dvm.Object, sig string, va *dvm.VaList, kind int) (ret uint64, fp bool) {
+	j := e.vm.Jni()
+	switch kind {
+	case ckObject:
+		if o := j.CallObjectMethodV(e.vm, obj, sig, va); o != nil {
+			return uint64(e.vm.Box(o)), false
+		}
+	case ckBoolean:
+		if j.CallBooleanMethodV(e.vm, obj, sig, va) {
+			return 1, false
+		}
+	case ckByte:
+		return uint64(uint32(int32(j.CallByteMethodV(e.vm, obj, sig, va)))), false
+	case ckChar:
+		return uint64(j.CallCharMethodV(e.vm, obj, sig, va)), false
+	case ckShort:
+		return uint64(uint32(int32(j.CallShortMethodV(e.vm, obj, sig, va)))), false
+	case ckInt:
+		return uint64(uint32(j.CallIntMethodV(e.vm, obj, sig, va))), false
+	case ckLong:
+		return uint64(j.CallLongMethodV(e.vm, obj, sig, va)), false
+	case ckFloat:
+		return uint64(math.Float32bits(j.CallFloatMethodV(e.vm, obj, sig, va))), true
+	case ckDouble:
+		return math.Float64bits(j.CallDoubleMethodV(e.vm, obj, sig, va)), true
+	case ckVoid:
+		j.CallVoidMethodV(e.vm, obj, sig, va)
+	}
+	return 0, false
+}
+
+func (e *Emulator) dispatchStaticCall(cls *dvm.Class, sig string, va *dvm.VaList, kind int) (ret uint64, fp bool) {
+	j := e.vm.Jni()
+	switch kind {
+	case ckObject:
+		if o := j.CallStaticObjectMethodV(e.vm, cls, sig, va); o != nil {
+			return uint64(e.vm.Box(o)), false
+		}
+	case ckBoolean:
+		if j.CallStaticBooleanMethodV(e.vm, cls, sig, va) {
+			return 1, false
+		}
+	case ckByte:
+		return uint64(uint32(int32(j.CallStaticByteMethodV(e.vm, cls, sig, va)))), false
+	case ckChar:
+		return uint64(j.CallStaticCharMethodV(e.vm, cls, sig, va)), false
+	case ckShort:
+		return uint64(uint32(int32(j.CallStaticShortMethodV(e.vm, cls, sig, va)))), false
+	case ckInt:
+		return uint64(uint32(j.CallStaticIntMethodV(e.vm, cls, sig, va))), false
+	case ckLong:
+		return uint64(j.CallStaticLongMethodV(e.vm, cls, sig, va)), false
+	case ckFloat:
+		return uint64(math.Float32bits(j.CallStaticFloatMethodV(e.vm, cls, sig, va))), true
+	case ckDouble:
+		return math.Float64bits(j.CallStaticDoubleMethodV(e.vm, cls, sig, va)), true
+	case ckVoid:
+		j.CallStaticVoidMethodV(e.vm, cls, sig, va)
+	}
+	return 0, false
+}
+
+// ---- primitive array helpers (all 8 JNI primitive types) -------------------
+
+func arrayLength(o *dvm.Object) int {
+	if o == nil {
+		return 0
+	}
+	switch v := o.Value.(type) {
+	case []byte:
+		return len(v)
+	case []bool:
+		return len(v)
+	case []uint16:
+		return len(v)
+	case []int16:
+		return len(v)
+	case []int32:
+		return len(v)
+	case []int64:
+		return len(v)
+	case []float32:
+		return len(v)
+	case []float64:
+		return len(v)
+	case []*dvm.Object:
+		return len(v)
+	case []dvm.Ref:
+		return len(v)
+	}
+	return 0
+}
+
+func (e *Emulator) newPrimArray(kind int, n int) dvm.Ref {
+	switch kind {
+	case 0: // Boolean
+		return dvm.NewBooleanArray(e.vm, make([]bool, n))
+	case 1: // Byte
+		return dvm.NewByteArray(e.vm, make([]byte, n))
+	case 2: // Char
+		return dvm.NewCharArray(e.vm, make([]uint16, n))
+	case 3: // Short
+		return dvm.NewShortArray(e.vm, make([]int16, n))
+	case 4: // Int
+		return dvm.NewIntArray(e.vm, make([]int32, n))
+	case 5: // Long
+		return dvm.NewLongArray(e.vm, make([]int64, n))
+	case 6: // Float
+		return dvm.NewFloatArray(e.vm, make([]float32, n))
+	case 7: // Double
+		return dvm.NewDoubleArray(e.vm, make([]float64, n))
+	}
+	return 0
+}
+
+func encodePrimSlice(o *dvm.Object) (raw []byte, elemSize int) {
+	if o == nil {
+		return nil, 1
+	}
+	switch v := o.Value.(type) {
+	case []byte:
+		return v, 1
+	case []bool:
+		out := make([]byte, len(v))
+		for i, b := range v {
+			if b {
+				out[i] = 1
+			}
+		}
+		return out, 1
+	case []uint16:
+		out := make([]byte, len(v)*2)
+		for i, x := range v {
+			binary.LittleEndian.PutUint16(out[i*2:], x)
+		}
+		return out, 2
+	case []int16:
+		out := make([]byte, len(v)*2)
+		for i, x := range v {
+			binary.LittleEndian.PutUint16(out[i*2:], uint16(x))
+		}
+		return out, 2
+	case []int32:
+		out := make([]byte, len(v)*4)
+		for i, x := range v {
+			binary.LittleEndian.PutUint32(out[i*4:], uint32(x))
+		}
+		return out, 4
+	case []int64:
+		out := make([]byte, len(v)*8)
+		for i, x := range v {
+			binary.LittleEndian.PutUint64(out[i*8:], uint64(x))
+		}
+		return out, 8
+	case []float32:
+		out := make([]byte, len(v)*4)
+		for i, x := range v {
+			binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(x))
+		}
+		return out, 4
+	case []float64:
+		out := make([]byte, len(v)*8)
+		for i, x := range v {
+			binary.LittleEndian.PutUint64(out[i*8:], math.Float64bits(x))
+		}
+		return out, 8
+	}
+	return nil, 1
+}
+
+func decodePrimSlice(o *dvm.Object, startElem, count int, src []byte) {
+	if o == nil {
+		return
+	}
+	switch v := o.Value.(type) {
+	case []byte:
+		copy(v[startElem:startElem+count], src)
+	case []bool:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = src[i] != 0
+		}
+	case []uint16:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = binary.LittleEndian.Uint16(src[i*2:])
+		}
+	case []int16:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = int16(binary.LittleEndian.Uint16(src[i*2:]))
+		}
+	case []int32:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = int32(binary.LittleEndian.Uint32(src[i*4:]))
+		}
+	case []int64:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = int64(binary.LittleEndian.Uint64(src[i*8:]))
+		}
+	case []float32:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = math.Float32frombits(binary.LittleEndian.Uint32(src[i*4:]))
+		}
+	case []float64:
+		for i := 0; i < count; i++ {
+			v[startElem+i] = math.Float64frombits(binary.LittleEndian.Uint64(src[i*8:]))
+		}
+	}
+}
+
+func (e *Emulator) pinPrimArray(arrRef, isCopyPtr uint64, reportCopy bool) uint64 {
+	o := e.vm.Deref(dvm.Ref(int32(arrRef)))
+	raw, _ := encodePrimSlice(o)
+	p := e.WriteScratch(raw)
+	e.arrayPins[p] = dvm.Ref(int32(arrRef))
+	if isCopyPtr != 0 {
+		var flag byte
+		if reportCopy {
+			flag = 1
+		}
+		_ = e.be.MemWrite(isCopyPtr, []byte{flag})
+	}
+	return p
+}
+
+func (e *Emulator) unpinPrimArray(arrRef, ptr, mode uint64) {
+	if mode != 2 { // 2 = JNI_ABORT
+		if o := e.vm.Deref(dvm.Ref(int32(arrRef))); o != nil {
+			n := arrayLength(o)
+			raw, esz := encodePrimSlice(o)
+			if len(raw) > 0 {
+				if d, err := e.be.MemRead(ptr, uint64(len(raw))); err == nil {
+					decodePrimSlice(o, 0, n, d)
+				}
+			}
+			_ = esz
+		}
+	}
+	if mode != 1 { // 1 = JNI_COMMIT (copy back, keep pinned)
+		if _, wasPinned := e.arrayPins[ptr]; wasPinned {
+			delete(e.arrayPins, ptr)
+			e.Free(ptr)
+		}
+	}
+}
+
+func (e *Emulator) getPrimArrayRegion(arrRef, rawStart, rawLen, dst uint64) {
+	o := e.vm.Deref(dvm.Ref(int32(arrRef)))
+	if o == nil {
+		return
+	}
+	n := arrayLength(o)
+	s, end, ok := jregion(rawStart, rawLen, n)
+	if !ok {
+		return
+	}
+	raw, esz := encodePrimSlice(o)
+	_ = e.be.MemWrite(dst, raw[s*esz:end*esz])
+}
+
+func (e *Emulator) setPrimArrayRegion(arrRef, rawStart, rawLen, src uint64) {
+	o := e.vm.Deref(dvm.Ref(int32(arrRef)))
+	if o == nil {
+		return
+	}
+	n := arrayLength(o)
+	s, end, ok := jregion(rawStart, rawLen, n)
+	if !ok {
+		return
+	}
+	_, esz := encodePrimSlice(o)
+	byteCount := uint64((end - s) * esz)
+	if d, err := e.be.MemRead(src, byteCount); err == nil {
+		decodePrimSlice(o, s, end-s, d)
+	}
+}
+
+// ---- call argument decoding ------------------------------------------------
+
 type callMode int
 
 const (
@@ -611,31 +991,34 @@ const (
 	modeA
 )
 
-// modeOf maps a Call<Type>Method slot to its argument form, given the slot of
-// the plain variant.
 func modeOf(idx, base int) callMode { return callMode(idx - base) }
 
-// callArgs decodes the argument list for a call in the given form. argPtr is
-// the JNIEnv argument index holding the va_list / jvalue array (or the first
-// value argument in the plain form).
 func (e *Emulator) callArgs(b emu.Backend, mode callMode, argPtr int) []uint64 {
+	const wantArgs = 16
 	switch mode {
 	case modeV:
-		return e.decodeVaList(e.jarg(b, argPtr), 8)
+		return e.decodeVaList(e.jarg(b, argPtr), wantArgs)
 	case modeA:
-		return e.decodeJValues(e.jarg(b, argPtr), 8)
+		return e.decodeJValues(e.jarg(b, argPtr), wantArgs)
 	default:
-		out := make([]uint64, 0, 8-argPtr)
+		out := make([]uint64, 0, wantArgs)
 		for i := argPtr; i <= 7; i++ {
 			out = append(out, e.jarg(b, i))
+		}
+		// Read AAPCS64 stack spill slots for direct calls with > (8-argPtr) args.
+		if sp, err := b.RegRead(emu.RegSP); err == nil && sp != 0 {
+			for k := 0; len(out) < wantArgs; k++ {
+				v, err := e.be.MemRead(sp+uint64(k)*8, 8)
+				if err != nil {
+					break
+				}
+				out = append(out, le64(v))
+			}
 		}
 		return out
 	}
 }
 
-// decodeJValues reads up to n 8-byte jvalue slots from a const jvalue* array.
-// Read one slot at a time: MemRead is all-or-nothing, and a real array is
-// usually shorter than the 8 slots we speculatively want.
 func (e *Emulator) decodeJValues(p uint64, n int) []uint64 {
 	out := make([]uint64, n)
 	if p == 0 {
@@ -651,8 +1034,6 @@ func (e *Emulator) decodeJValues(p uint64, n int) []uint64 {
 	return out
 }
 
-// callStaticInfo decodes a static Call<Type>Method[V/A]: returns the class, the
-// "Class->name+sig" key, and the decoded args.
 func (e *Emulator) callStaticInfo(b emu.Backend, mode callMode) (*dvm.Class, string, *dvm.VaList) {
 	mr := e.methods[dvm.Ref(int32(e.jarg(b, 2)))]
 	if mr == nil {
@@ -662,12 +1043,29 @@ func (e *Emulator) callStaticInfo(b emu.Backend, mode callMode) (*dvm.Class, str
 	return mr.cls, mr.cls.Name + "->" + mr.m.Name + mr.m.Sig, dvm.NewVaList(e.vm, args)
 }
 
-// maxJArray caps a guest-supplied array length. jsize is a signed 32-bit count,
-// so a negative or absurd value reaching make() is either an unrecoverable
-// makeslice panic or a multi-GiB allocation — from one guest register.
+func (e *Emulator) callInstanceInfo(b emu.Backend, mode callMode, nonvirt bool) (*dvm.Object, string, *dvm.VaList) {
+	obj := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))
+	midArg := 2
+	argStart := 3
+	var targetCls *dvm.Class
+	if nonvirt {
+		targetCls = e.derefClass(e.jarg(b, 2))
+		midArg = 3
+		argStart = 4
+	}
+	mr := e.methods[dvm.Ref(int32(e.jarg(b, midArg)))]
+	if obj == nil || mr == nil {
+		return nil, "", nil
+	}
+	if targetCls == nil {
+		targetCls = mr.cls
+	}
+	args := e.callArgs(b, mode, argStart)
+	return obj, targetCls.Name + "->" + mr.m.Name + mr.m.Sig, dvm.NewVaList(e.vm, args)
+}
+
 const maxJArray = 1 << 26 // 64 Mi elements
 
-// jsize narrows a raw register to a sane, non-negative JNI array length.
 func jsize(raw uint64) int {
 	n := int(int32(raw))
 	if n < 0 {
@@ -679,10 +1077,6 @@ func jsize(raw uint64) int {
 	return n
 }
 
-// jregion decodes a (start, len) array/string region pair against a container
-// of length n, reporting whether it is wholly in bounds. Both come straight
-// from guest registers, so the arithmetic is done in int64 to keep a large or
-// negative value from wrapping past the bounds check and panicking the host.
 func jregion(rawStart, rawLen uint64, n int) (start, end int, ok bool) {
 	s, l := int64(int32(rawStart)), int64(int32(rawLen))
 	if s < 0 || l < 0 || s+l > int64(n) {
@@ -691,32 +1085,51 @@ func jregion(rawStart, rawLen uint64, n int) (start, end int, ok bool) {
 	return int(s), int(s + l), true
 }
 
-// isAssignable reports whether sub is target or descends from it, walking the
-// Super chain LoadDex records. Everything is assignable to java/lang/Object.
-//
-// This used to be hard-coded true, which sends type-dispatch glue
-// (`if (IsInstanceOf(o, String)) ... else if (IsInstanceOf(o, byte[])) ...`)
-// down the first branch unconditionally. An unknown class errs on the side of
-// true so a host that hasn't modelled its hierarchy keeps the old behaviour.
+// isAssignable walks both Super and implemented Interfaces loaded via LoadDex.
 func isAssignable(sub, target *dvm.Class) bool {
 	if sub == nil || target == nil {
 		return true
 	}
-	if target.Name == "java/lang/Object" {
+	if target.Name == "java/lang/Object" || sub.Name == target.Name {
 		return true
 	}
-	for c, depth := sub, 0; c != nil && depth < 64; c, depth = c.Super, depth+1 {
+	seen := map[string]bool{}
+	queue := []*dvm.Class{sub}
+	for len(queue) > 0 && len(seen) < 256 {
+		c := queue[0]
+		queue = queue[1:]
+		if c == nil || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
 		if c.Name == target.Name {
 			return true
 		}
+		if c.Super != nil {
+			queue = append(queue, c.Super)
+		}
+		queue = append(queue, c.Interfaces...)
 	}
-	// A nil Super means no ancestry was ever recorded for sub (no DEX loaded),
-	// so "no" would be a guess. Only answer no when we actually walked a chain.
-	return sub.Super == nil
+	// If sub has neither a recorded superclass nor interfaces (no DEX loaded),
+	// preserve the permissive fallback unless both are distinct well-known built-ins.
+	if sub.Super == nil && len(sub.Interfaces) == 0 {
+		if isBuiltinFinal(sub.Name) || isBuiltinFinal(target.Name) {
+			return sub.Name == target.Name
+		}
+		return true
+	}
+	return false
 }
 
-// JNI field type kinds, in the order the JNINativeInterface lays them out
-// (getters 95..103 / 145..153, setters 104..112 / 154..162).
+func isBuiltinFinal(name string) bool {
+	switch name {
+	case "java/lang/String", "java/lang/Integer", "java/lang/Long", "java/lang/Boolean",
+		"[B", "[Z", "[C", "[S", "[I", "[J", "[F", "[D":
+		return true
+	}
+	return false
+}
+
 const (
 	fkObject = iota
 	fkBoolean
@@ -729,8 +1142,6 @@ const (
 	fkDouble
 )
 
-// narrowField truncates a raw 64-bit field value to the width the JNI type
-// returns in X0. Object/Long/Float/Double are already full-width.
 func narrowField(v uint64, kind int) uint64 {
 	switch kind {
 	case fkBoolean:
@@ -744,68 +1155,99 @@ func narrowField(v uint64, kind int) uint64 {
 		return uint64(uint16(v))
 	case fkShort:
 		return uint64(uint32(int32(int16(v))))
-	case fkInt:
+	case fkInt, fkFloat:
 		return uint64(uint32(v))
 	}
 	return v
 }
 
-// getField reads an instance field. A value the guest itself wrote wins; only
-// when there is none do we ask the Jni handler, so a host still gets to model
-// fields the guest only ever reads.
 func (e *Emulator) getField(obj *dvm.Object, sig string, kind int) uint64 {
 	if v, ok := obj.Field(sig); ok {
 		raw, _ := v.(uint64)
 		return narrowField(raw, kind)
 	}
+	j := e.vm.Jni()
 	switch kind {
 	case fkObject:
-		if o := e.vm.Jni().GetObjectField(e.vm, obj, sig); o != nil {
+		if o := j.GetObjectField(e.vm, obj, sig); o != nil {
 			return uint64(e.vm.Box(o))
 		}
 	case fkBoolean:
-		if e.vm.Jni().GetBooleanField(e.vm, obj, sig) {
+		if j.GetBooleanField(e.vm, obj, sig) {
 			return 1
 		}
 	case fkLong:
-		return uint64(e.vm.Jni().GetLongField(e.vm, obj, sig))
+		return uint64(j.GetLongField(e.vm, obj, sig))
+	case fkFloat:
+		return uint64(math.Float32bits(j.GetFloatField(e.vm, obj, sig)))
+	case fkDouble:
+		return math.Float64bits(j.GetDoubleField(e.vm, obj, sig))
 	case fkByte, fkChar, fkShort, fkInt:
-		return narrowField(uint64(uint32(e.vm.Jni().GetIntField(e.vm, obj, sig))), kind)
+		return narrowField(uint64(uint32(j.GetIntField(e.vm, obj, sig))), kind)
 	}
 	return 0
 }
 
-// setField records an instance field write so a later get reads it back, and
-// still notifies the Jni handler for object fields (hosts observe those).
 func (e *Emulator) setField(obj *dvm.Object, sig string, kind int, raw uint64) {
 	obj.SetField(sig, raw)
-	if kind == fkObject {
-		e.vm.Jni().SetObjectField(e.vm, obj, sig, e.vm.Deref(dvm.Ref(int32(raw))))
+	j := e.vm.Jni()
+	switch kind {
+	case fkObject:
+		j.SetObjectField(e.vm, obj, sig, e.vm.Deref(dvm.Ref(int32(raw))))
+	case fkBoolean:
+		j.SetBooleanField(e.vm, obj, sig, raw&0xff != 0)
+	case fkByte, fkChar, fkShort, fkInt:
+		j.SetIntField(e.vm, obj, sig, int32(uint32(raw)))
+	case fkLong:
+		j.SetLongField(e.vm, obj, sig, int64(raw))
+	case fkFloat:
+		j.SetFloatField(e.vm, obj, sig, math.Float32frombits(uint32(raw)))
+	case fkDouble:
+		j.SetDoubleField(e.vm, obj, sig, math.Float64frombits(raw))
 	}
 }
 
-// getStaticField mirrors getField for static fields. Static writes live in an
-// emulator-level map that Snapshot/Restore rewinds — dvm.Class is deliberately
-// never rewound, so storing them there would leak state between pooled calls.
 func (e *Emulator) getStaticField(cls *dvm.Class, sig string, kind int) uint64 {
 	if raw, ok := e.staticFields[sig]; ok {
 		return narrowField(raw, kind)
 	}
+	j := e.vm.Jni()
 	switch kind {
 	case fkObject:
-		if o := e.vm.Jni().GetStaticObjectField(e.vm, cls, sig); o != nil {
+		if o := j.GetStaticObjectField(e.vm, cls, sig); o != nil {
 			return uint64(e.vm.Box(o))
 		}
+	case fkBoolean:
+		if j.GetStaticBooleanField(e.vm, cls, sig) {
+			return 1
+		}
 	case fkLong:
-		return uint64(e.vm.Jni().GetStaticLongField(e.vm, cls, sig))
-	case fkBoolean, fkByte, fkChar, fkShort, fkInt:
-		return narrowField(uint64(uint32(e.vm.Jni().GetStaticIntField(e.vm, cls, sig))), kind)
+		return uint64(j.GetStaticLongField(e.vm, cls, sig))
+	case fkFloat:
+		return uint64(math.Float32bits(j.GetStaticFloatField(e.vm, cls, sig)))
+	case fkDouble:
+		return math.Float64bits(j.GetStaticDoubleField(e.vm, cls, sig))
+	case fkByte, fkChar, fkShort, fkInt:
+		return narrowField(uint64(uint32(j.GetStaticIntField(e.vm, cls, sig))), kind)
 	}
 	return 0
 }
 
-// fieldInfo decodes an instance field access (obj at arg1, fieldID at arg2)
-// into the target object and its "Class->name:Sig" lookup string.
+func (e *Emulator) setStaticField(cls *dvm.Class, sig string, kind int, raw uint64) {
+	e.staticFields[sig] = raw
+	j := e.vm.Jni()
+	switch kind {
+	case fkObject:
+		j.SetStaticObjectField(e.vm, cls, sig, e.vm.Deref(dvm.Ref(int32(raw))))
+	case fkBoolean:
+		j.SetStaticBooleanField(e.vm, cls, sig, raw&0xff != 0)
+	case fkByte, fkChar, fkShort, fkInt:
+		j.SetStaticIntField(e.vm, cls, sig, int32(uint32(raw)))
+	case fkLong:
+		j.SetStaticLongField(e.vm, cls, sig, int64(raw))
+	}
+}
+
 func (e *Emulator) fieldInfo(b emu.Backend) (*dvm.Object, string) {
 	obj := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))
 	fr := e.fields[dvm.Ref(int32(e.jarg(b, 2)))]
@@ -815,7 +1257,6 @@ func (e *Emulator) fieldInfo(b emu.Backend) (*dvm.Object, string) {
 	return obj, fr.cls.Name + "->" + fr.f.Name + ":" + fr.f.Sig
 }
 
-// staticFieldInfo decodes a static field access (class at arg1, fieldID at arg2).
 func (e *Emulator) staticFieldInfo(b emu.Backend) (*dvm.Class, string) {
 	fr := e.fields[dvm.Ref(int32(e.jarg(b, 2)))]
 	if fr == nil {
@@ -824,9 +1265,6 @@ func (e *Emulator) staticFieldInfo(b emu.Backend) (*dvm.Class, string) {
 	return fr.cls, fr.cls.Name + "->" + fr.f.Name + ":" + fr.f.Sig
 }
 
-// classAllowed reports whether FindClass should report a class as found. With
-// no filter set every class is found; with a filter (SetFoundClassFilter) only
-// the listed classes are — mirroring unidbg's addFilterFoundClass.
 func (e *Emulator) classAllowed(name string) bool {
 	if e.classFilter == nil {
 		return true
@@ -852,19 +1290,6 @@ func (e *Emulator) gbytes(ref uint64) []byte {
 	return nil
 }
 
-// callInstanceInfo decodes an instance Call<Type>Method[V]: returns the target
-// object, the "class->name+sig" key, and the decoded args.
-func (e *Emulator) callInstanceInfo(b emu.Backend, mode callMode) (*dvm.Object, string, *dvm.VaList) {
-	obj := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))
-	mr := e.methods[dvm.Ref(int32(e.jarg(b, 2)))]
-	if obj == nil || mr == nil {
-		return nil, "", nil
-	}
-	args := e.callArgs(b, mode, 3)
-	return obj, mr.cls.Name + "->" + mr.m.Name + mr.m.Sig, dvm.NewVaList(e.vm, args)
-}
-
-// classRef returns (interning) a jclass handle for a class name.
 func (e *Emulator) classRef(name string) dvm.Ref {
 	if r, ok := e.classRefs[name]; ok {
 		return r
@@ -875,7 +1300,6 @@ func (e *Emulator) classRef(name string) dvm.Ref {
 	return r
 }
 
-// derefClass resolves a jclass handle back to its *dvm.Class.
 func (e *Emulator) derefClass(ref uint64) *dvm.Class {
 	o := e.vm.Deref(dvm.Ref(int32(ref)))
 	if o == nil {

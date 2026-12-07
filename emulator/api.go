@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/sisi0318/gonidbg/internal/arm64"
 	"github.com/sisi0318/gonidbg/internal/emu"
 )
 
@@ -26,6 +27,22 @@ func (e *Emulator) Alloc(size uint64, prot int) uint64 {
 // Malloc maps a fresh read/write guest region and returns its base.
 func (e *Emulator) Malloc(size uint64) uint64 { return e.Alloc(size, ProtRead|ProtWrite) }
 
+// Free unmaps a guest region previously allocated at base addr via Alloc,
+// Malloc, WriteScratch, or WriteCStringAlloc, returning its virtual address
+// pages to the arena free-gap pool for reuse. Returns true if freed.
+func (e *Emulator) Free(addr uint64) bool {
+	if addr == 0 || e.closed() {
+		return false
+	}
+	r, ok := e.mem.Find(addr)
+	if !ok || r.Addr != addr {
+		return false
+	}
+	e.mem.Munmap(r.Addr, r.Size)
+	_ = e.be.MemUnmap(r.Addr, r.Size)
+	return true
+}
+
 // WriteScratch copies bytes into a fresh RW region and returns the address.
 func (e *Emulator) WriteScratch(data []byte) uint64 {
 	a := e.Alloc(uint64(len(data))+16, ProtRead|ProtWrite)
@@ -47,7 +64,23 @@ func (e *Emulator) WriteCString(addr uint64, s string) error {
 // WriteCStringAlloc allocates a region, writes s+NUL, and returns its address.
 func (e *Emulator) WriteCStringAlloc(s string) uint64 { return e.WriteScratch(append([]byte(s), 0)) }
 
-// ReadU32 / ReadU64 read a little-endian integer from guest memory.
+// ReadU8 / ReadU16 / ReadU32 / ReadU64 read little-endian integers from guest memory.
+func (e *Emulator) ReadU8(addr uint64) (uint8, error) {
+	b, err := e.be.MemRead(addr, 1)
+	if err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+func (e *Emulator) ReadU16(addr uint64) (uint16, error) {
+	b, err := e.be.MemRead(addr, 2)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint16(b), nil
+}
+
 func (e *Emulator) ReadU32(addr uint64) (uint32, error) {
 	b, err := e.be.MemRead(addr, 4)
 	if err != nil {
@@ -55,6 +88,7 @@ func (e *Emulator) ReadU32(addr uint64) (uint32, error) {
 	}
 	return binary.LittleEndian.Uint32(b), nil
 }
+
 func (e *Emulator) ReadU64(addr uint64) (uint64, error) {
 	b, err := e.be.MemRead(addr, 8)
 	if err != nil {
@@ -63,20 +97,37 @@ func (e *Emulator) ReadU64(addr uint64) (uint64, error) {
 	return binary.LittleEndian.Uint64(b), nil
 }
 
-// WriteU32 / WriteU64 write a little-endian integer to guest memory.
+// WriteU8 / WriteU16 / WriteU32 / WriteU64 write little-endian integers to guest memory.
+func (e *Emulator) WriteU8(addr uint64, v uint8) error {
+	return e.be.MemWrite(addr, []byte{v})
+}
+
+func (e *Emulator) WriteU16(addr uint64, v uint16) error {
+	var b [2]byte
+	binary.LittleEndian.PutUint16(b[:], v)
+	return e.be.MemWrite(addr, b[:])
+}
+
 func (e *Emulator) WriteU32(addr uint64, v uint32) error {
 	var b [4]byte
 	binary.LittleEndian.PutUint32(b[:], v)
 	return e.be.MemWrite(addr, b[:])
 }
+
 func (e *Emulator) WriteU64(addr uint64, v uint64) error { return putU64(e.be, addr, v) }
 
 // ReadCStr reads a NUL-terminated string from guest memory.
 func (e *Emulator) ReadCStr(addr uint64) (string, error) {
+	if addr == 0 {
+		return "", nil
+	}
 	var out []byte
 	for {
 		b, err := e.be.MemRead(addr+uint64(len(out)), 64)
 		if err != nil {
+			if len(out) > 0 {
+				return string(out), nil
+			}
 			return "", err
 		}
 		for _, c := range b {
@@ -94,13 +145,53 @@ func (e *Emulator) ReadCStr(addr uint64) (string, error) {
 // ReadCString is an alias for ReadCStr (unidbg-style naming).
 func (e *Emulator) ReadCString(addr uint64) (string, error) { return e.ReadCStr(addr) }
 
+// ---- disassembly -----------------------------------------------------------
+
+// DisasmInsn is one disassembled AArch64 instruction from guest memory.
+type DisasmInsn struct {
+	Addr   uint64
+	Raw    uint32
+	Text   string
+	Symbol string
+}
+
+func (d DisasmInsn) String() string {
+	return fmt.Sprintf("0x%08x (%s): %08x  %s", d.Addr, d.Symbol, d.Raw, d.Text)
+}
+
+// Disasm disassembles count AArch64 instructions starting at guest addr using
+// gonidbg's built-in pure-Go disassembler.
+func (e *Emulator) Disasm(addr uint64, count int) ([]DisasmInsn, error) {
+	if e.closed() {
+		return nil, errClosed
+	}
+	if count <= 0 {
+		return nil, nil
+	}
+	rawBytes, err := e.be.MemRead(addr, uint64(count)*4)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DisasmInsn, 0, count)
+	for i := 0; i+4 <= len(rawBytes); i += 4 {
+		pc := addr + uint64(i)
+		w := binary.LittleEndian.Uint32(rawBytes[i : i+4])
+		out = append(out, DisasmInsn{
+			Addr:   pc,
+			Raw:    w,
+			Text:   arm64.Disasm(w, pc),
+			Symbol: e.NearestSym(pc),
+		})
+	}
+	return out, nil
+}
+
 // ---- function replacement (native hook) -----------------------------------
 
-// Hook is the context passed to a Replace callback: read the incoming args and
-// reach the emulator for memory access; the callback's return value becomes X0.
+// Hook is the context passed to Replace and inline Hook* callbacks.
 type Hook struct{ e *Emulator }
 
-// Emu returns the emulator, for memory access inside a Replace callback.
+// Emu returns the emulator, for memory access inside a hook callback.
 func (h *Hook) Emu() *Emulator { return h.e }
 
 // Arg returns integer argument / register Xi (0-based, X0..X7).
@@ -112,17 +203,38 @@ func (h *Hook) Arg(i int) uint64 {
 	return v
 }
 
-// Reg returns register Xi for any i in 0..30 (also 31=SP, 32=PC, 33=NZCV) via the
-// full GP register file. Use this instead of Arg for X8..X30 (Arg only covers X0..X7).
+// Reg returns register Xi for any i in 0..30 (plus 31=SP, 32=PC, 33=NZCV).
 func (h *Hook) Reg(i int) uint64 {
-	if i < 0 || i > 33 {
+	switch {
+	case i >= 0 && i <= 30:
+		v, _ := h.e.be.RegRead(emu.RegX0 + emu.Reg(i))
+		return v
+	case i == 31:
+		v, _ := h.e.be.RegRead(emu.RegSP)
+		return v
+	case i == 32:
+		v, _ := h.e.be.RegRead(emu.RegPC)
+		return v
+	case i == 33:
+		v, _ := h.e.be.RegRead(emu.RegNZCV)
+		return v
+	default:
 		return 0
 	}
-	regs, err := h.e.be.ReadGPRegs()
-	if err != nil {
-		return 0
+}
+
+// SetReg writes register Xi for any i in 0..30 (plus 31=SP, 32=PC, 33=NZCV).
+func (h *Hook) SetReg(i int, v uint64) {
+	switch {
+	case i >= 0 && i <= 30:
+		_ = h.e.be.RegWrite(emu.RegX0+emu.Reg(i), v)
+	case i == 31:
+		_ = h.e.be.RegWrite(emu.RegSP, v)
+	case i == 32:
+		_ = h.e.be.RegWrite(emu.RegPC, v)
+	case i == 33:
+		_ = h.e.be.RegWrite(emu.RegNZCV, v)
 	}
-	return regs[i]
 }
 
 // SetArg sets register Xi (0..7) — e.g. to rewrite an argument from an inline hook.
@@ -132,7 +244,7 @@ func (h *Hook) SetArg(i int, v uint64) {
 	}
 }
 
-// PC / SP / LR read those registers (handy inside an inline hook).
+// PC / SP / LR read those registers.
 func (h *Hook) PC() uint64 { v, _ := h.e.be.RegRead(emu.RegPC); return v }
 func (h *Hook) SP() uint64 { v, _ := h.e.be.RegRead(emu.RegSP); return v }
 func (h *Hook) LR() uint64 { v, _ := h.e.be.RegRead(emu.RegLR); return v }
@@ -140,22 +252,34 @@ func (h *Hook) LR() uint64 { v, _ := h.e.be.RegRead(emu.RegLR); return v }
 // SetPC redirects execution (e.g. skip an instruction, jump elsewhere).
 func (h *Hook) SetPC(v uint64) { _ = h.e.be.RegWrite(emu.RegPC, v) }
 
-// ReplaceFunc is a Go stand-in for a native function; its return value is the
-// function's return (X0).
+// Return short-circuits the hooked function from an inline HookAddr callback by
+// writing ret to X0 and jumping immediately to LR.
+func (h *Hook) Return(ret uint64) {
+	_ = h.e.be.RegWrite(emu.RegX0, ret)
+	_ = h.e.be.RegWrite(emu.RegPC, h.LR())
+}
+
+// ReplaceFunc is a Go stand-in for a native function; its return value is X0.
 type ReplaceFunc func(h *Hook) uint64
 
 // Replace makes calls to the function at addr run fn instead (the entry is
-// overwritten with an `svc; ret` trampoline). This is gonidbg's analogue of
-// unidbg's hook/replace: model or stub a native function in Go. Works on both
-// engines (it's a trap, not an inline patch).
+// overwritten with an `svc #0; ret` trampoline, preserving the original 8 bytes
+// so Unreplace can restore the native implementation). Works across all three
+// CPU backends (interp, unicorn, dynarmic).
 func (e *Emulator) Replace(addr uint64, fn ReplaceFunc) {
+	if _, already := e.origBytes[addr]; !already {
+		if old, err := e.be.MemRead(addr, 8); err == nil && len(old) == 8 {
+			cp := make([]byte, 8)
+			copy(cp, old)
+			e.origBytes[addr] = cp
+		}
+	}
 	e.replaced[addr] = func(em *Emulator, b emu.Backend) {
 		ret := fn(&Hook{em})
 		_ = b.RegWrite(emu.RegX0, ret)
 	}
-	// svc #0 ; ret  — trap to onInterrupt, which dispatches to e.replaced[addr].
 	_ = e.be.MemWrite(addr, []byte{0x01, 0x00, 0x00, 0xd4, 0xc0, 0x03, 0x5f, 0xd6})
-	_ = e.be.FlushCache() // drop any stale translation of the old code
+	_ = e.be.FlushCache()
 }
 
 // ReplaceSymbol is Replace by exported symbol name.
@@ -168,15 +292,38 @@ func (e *Emulator) ReplaceSymbol(name string, fn ReplaceFunc) error {
 	return nil
 }
 
+// Unreplace removes a Replace hook at addr and restores the original 8 bytes of
+// guest code (or canonical host stub). Returns true if a hook was removed.
+func (e *Emulator) Unreplace(addr uint64) bool {
+	if _, ok := e.replaced[addr]; !ok {
+		return false
+	}
+	delete(e.replaced, addr)
+	if orig, ok := e.origBytes[addr]; ok {
+		_ = e.be.MemWrite(addr, orig)
+		delete(e.origBytes, addr)
+		_ = e.be.FlushCache()
+	}
+	return true
+}
+
+// UnreplaceSymbol removes a Replace hook by exported symbol name.
+func (e *Emulator) UnreplaceSymbol(name string) error {
+	addr, ok := e.Sym(name)
+	if !ok {
+		return fmt.Errorf("symbol %q not found", name)
+	}
+	if !e.Unreplace(addr) {
+		return fmt.Errorf("symbol %q is not replaced", name)
+	}
+	return nil
+}
+
 // ---- inline hooks ----------------------------------------------------------
 
 // HookAddr installs an inline hook that fires every time guest PC reaches addr
-// (mid-function, not just at the entry like Replace). The callback reads/edits
-// registers via *Hook — rewrite an argument, capture a value, or SetPC to skip
-// or redirect. Returns a remover.
-//
-// Requires the Unicorn engine: dynarmic is a block JIT with no per-instruction
-// hook, so HookAddr errors there (use Replace for function-entry interception).
+// (mid-function, not just at the entry like Replace). Supported on interp and
+// unicorn backends.
 func (e *Emulator) HookAddr(addr uint64, fn func(h *Hook)) (func(), error) {
 	if !emu.HasCodeHooks(e.be) {
 		return nil, fmt.Errorf("HookAddr: inline hooks need an engine with per-instruction hooks (current %q); use Replace for entry hooks", e.engine)
@@ -200,7 +347,7 @@ func (e *Emulator) HookSymbol(name string, fn func(h *Hook)) (func(), error) {
 }
 
 // HookRange installs a per-instruction hook over [start,end); fn gets the Hook
-// and the current PC. Like HookAddr but for a whole region (Unicorn only).
+// and the current PC. Supported on interp and unicorn backends.
 func (e *Emulator) HookRange(start, end uint64, fn func(h *Hook, addr uint64)) (func(), error) {
 	if !emu.HasCodeHooks(e.be) {
 		return nil, fmt.Errorf("HookRange needs an engine with per-instruction hooks (current %q)", e.engine)
@@ -214,8 +361,7 @@ func (e *Emulator) HookRange(start, end uint64, fn func(h *Hook, addr uint64)) (
 	return func() { _ = h.Remove() }, nil
 }
 
-// HookMemRead fires on every valid memory READ in [start,end]; fn gets the Hook
-// (h.PC() = the reading instruction) and the read (addr,size). Unicorn only.
+// HookMemRead fires on every valid memory READ in [start,end].
 func (e *Emulator) HookMemRead(start, end uint64, fn func(h *Hook, addr uint64, size int)) (func(), error) {
 	if !emu.HasCodeHooks(e.be) {
 		return nil, fmt.Errorf("HookMemRead needs an engine with memory hooks (current %q)", e.engine)
@@ -229,8 +375,7 @@ func (e *Emulator) HookMemRead(start, end uint64, fn func(h *Hook, addr uint64, 
 	return func() { _ = h.Remove() }, nil
 }
 
-// HookMemWrite fires on every valid memory WRITE in [start,end]; fn gets the Hook
-// (h.PC() = the writing instruction), the (addr,size), and the value being written. Unicorn only.
+// HookMemWrite fires on every valid memory WRITE in [start,end].
 func (e *Emulator) HookMemWrite(start, end uint64, fn func(h *Hook, addr uint64, size int, value int64)) (func(), error) {
 	if !emu.HasCodeHooks(e.be) {
 		return nil, fmt.Errorf("HookMemWrite needs an engine with memory hooks (current %q)", e.engine)
@@ -246,12 +391,15 @@ func (e *Emulator) HookMemWrite(start, end uint64, fn func(h *Hook, addr uint64,
 
 // ---- tracing ---------------------------------------------------------------
 
-// Trace prints every executed instruction's PC (with nearest symbol) in
-// [start,end). Returns a remover. Requires a backend with per-instruction
-// hooks (Unicorn); on dynarmic this is a no-op (block JIT, no instr hook).
+// Trace prints every executed instruction's PC (with nearest symbol and
+// disassembly) in [start,end). Returns a remover.
 func (e *Emulator) Trace(start, end uint64) (func(), error) {
 	h, err := e.be.HookCode(start, end, func(b emu.Backend, addr uint64, size uint32) {
-		fmt.Printf("[trace] 0x%x  %s\n", addr, e.NearestSym(addr))
+		if raw, ok := e.insnAt(addr); ok {
+			fmt.Printf("[trace] 0x%x  %-32s  %08x  %s\n", addr, e.NearestSym(addr), raw, arm64.Disasm(raw, addr))
+		} else {
+			fmt.Printf("[trace] 0x%x  %s\n", addr, e.NearestSym(addr))
+		}
 	})
 	if err != nil {
 		return nil, err

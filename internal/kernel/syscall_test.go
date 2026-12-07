@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/sisi0318/gonidbg/internal/emu"
+	"github.com/sisi0318/gonidbg/internal/memory"
+	"github.com/sisi0318/gonidbg/internal/vfs"
 )
 
 // memBE is an in-memory emu.Backend (sparse pages) for exercising syscall
@@ -279,5 +282,123 @@ func TestGetrandomUnwritableDest(t *testing.T) {
 	c.RandSeed = 1
 	if ret := sysGetrandom(c, [6]uint64{0x40000000, 32}); ret != -EFAULT {
 		t.Errorf("returned %d, want -EFAULT (%d)", ret, -EFAULT)
+	}
+}
+
+func TestLseekNegativeOffsetRejectsEINVAL(t *testing.T) {
+	be := newMemBE()
+	c := newCtx(be)
+	fd := int32(100)
+	c.fdTable()[fd] = &openFile{path: "/x", data: []byte("0123456789"), pos: 4}
+
+	// Negative SEEK_SET (-100) must return -EINVAL without moving pos or panicking
+	// on subsequent read().
+	neg100 := ^uint64(100 - 1)
+	if ret := sysLseek(c, [6]uint64{uint64(fd), neg100, 0 /* SEEK_SET */}); ret != -EINVAL {
+		t.Fatalf("lseek(SEEK_SET, -100) = %d, want -EINVAL (%d)", ret, -EINVAL)
+	}
+	if c.fdTable()[fd].pos != 4 {
+		t.Fatalf("pos changed to %d after failed lseek", c.fdTable()[fd].pos)
+	}
+	if ret := sysRead(c, [6]uint64{uint64(fd), 0x40000000, 3}); ret != 3 {
+		t.Fatalf("read after rejected lseek = %d, want 3", ret)
+	}
+}
+
+func TestPipe2ReadWriteEOFAndEPIPE(t *testing.T) {
+	be := newMemBE()
+	c := newCtx(be)
+	if ret := sysPipe2(c, [6]uint64{0x40000000, 0}); ret != 0 {
+		t.Fatalf("pipe2 = %d, want 0", ret)
+	}
+	raw, _ := be.MemRead(0x40000000, 8)
+	rfd := binary.LittleEndian.Uint32(raw[0:4])
+	wfd := binary.LittleEndian.Uint32(raw[4:8])
+
+	_ = be.MemWrite(0x40001000, []byte("ping-pipe"))
+	if ret := sysWrite(c, [6]uint64{uint64(wfd), 0x40001000, 9}); ret != 9 {
+		t.Fatalf("pipe write = %d, want 9", ret)
+	}
+	if ret := sysRead(c, [6]uint64{uint64(rfd), 0x40002000, 9}); ret != 9 {
+		t.Fatalf("pipe read = %d, want 9", ret)
+	}
+	got, _ := be.MemRead(0x40002000, 9)
+	if string(got) != "ping-pipe" {
+		t.Fatalf("pipe data = %q, want %q", string(got), "ping-pipe")
+	}
+
+	// Closing write-end yields EOF (0) on empty pipe read.
+	_ = sysClose(c, [6]uint64{uint64(wfd)})
+	if ret := sysRead(c, [6]uint64{uint64(rfd), 0x40002000, 9}); ret != 0 {
+		t.Fatalf("pipe read after write close = %d, want 0 (EOF)", ret)
+	}
+}
+
+func TestFileBackedMmapGetdentsAndProcFdReadlink(t *testing.T) {
+	be := newMemBE()
+	fs := vfs.New("../../assets", 1234, "com.test.app")
+	fs.PutFile("/data/local/tmp/blob.bin", []byte("MMAP-FILE-BACKED-CONTENT"))
+	c := &Context{
+		B:   be,
+		Mem: memory.NewSpace(),
+		VFS: fs,
+		Pid: 1234,
+	}
+
+	// Open /data/local/tmp/blob.bin and mmap it at offset 0.
+	_ = be.MemWrite(0x30000000, []byte("/data/local/tmp/blob.bin\x00"))
+	AT_FDCWD := ^uint64(100 - 1)
+	fd := sysOpenat(c, [6]uint64{AT_FDCWD, 0x30000000, 0, 0})
+	if fd < 3 {
+		t.Fatalf("openat blob.bin = %d", fd)
+	}
+	addr := sysMmap(c, [6]uint64{0, 0x1000, emu.ProtRead, 0x02 /* MAP_PRIVATE */, uint64(fd), 0})
+	if addr <= 0 {
+		t.Fatalf("file-backed mmap = %d", addr)
+	}
+	mapped, _ := be.MemRead(uint64(addr), 24)
+	if string(mapped) != "MMAP-FILE-BACKED-CONTENT" {
+		t.Fatalf("mmap content = %q, want %q", string(mapped), "MMAP-FILE-BACKED-CONTENT")
+	}
+
+	// readlinkat on /proc/self/fd/<fd> must resolve to the open file's guest path.
+	linkPath := fmt.Sprintf("/proc/self/fd/%d\x00", fd)
+	_ = be.MemWrite(0x30000100, []byte(linkPath))
+	n := sysReadlinkat(c, [6]uint64{AT_FDCWD, 0x30000100, 0x30000200, 128})
+	if n <= 0 {
+		t.Fatalf("readlinkat(%s) = %d", linkPath, n)
+	}
+	target, _ := be.MemRead(0x30000200, uint64(n))
+	if string(target) != "/data/local/tmp/blob.bin" {
+		t.Fatalf("readlink /proc/self/fd = %q, want /data/local/tmp/blob.bin", string(target))
+	}
+
+	// Open /proc/self as a directory fd, enumerate via getdents64, and open relative "comm".
+	_ = be.MemWrite(0x30000300, []byte("/proc/self\x00"))
+	dirfd := sysOpenat(c, [6]uint64{AT_FDCWD, 0x30000300, 0, 0})
+	if dirfd < 3 {
+		t.Fatalf("openat(/proc/self) = %d", dirfd)
+	}
+	dn := sysGetdents64(c, [6]uint64{uint64(dirfd), 0x30001000, 1024})
+	if dn <= 0 {
+		t.Fatalf("getdents64(/proc/self) = %d", dn)
+	}
+	dentRaw, _ := be.MemRead(0x30001000, uint64(dn))
+	if !strings.Contains(string(dentRaw), "maps") || !strings.Contains(string(dentRaw), "status") {
+		t.Fatalf("getdents64 output missing maps/status")
+	}
+
+	_ = be.MemWrite(0x30000400, []byte("comm\x00"))
+	commFd := sysOpenat(c, [6]uint64{uint64(dirfd), 0x30000400, 0, 0})
+	if commFd < 3 {
+		t.Fatalf("relative openat(dirfd, \"comm\") = %d", commFd)
+	}
+	rn := sysRead(c, [6]uint64{uint64(commFd), 0x30000500, 64})
+	if rn <= 0 {
+		t.Fatalf("read comm = %d", rn)
+	}
+	commBytes, _ := be.MemRead(0x30000500, uint64(rn))
+	if !strings.Contains(string(commBytes), "com.test.app") {
+		t.Fatalf("comm = %q, want substring com.test.app", string(commBytes))
 	}
 }

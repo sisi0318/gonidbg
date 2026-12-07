@@ -554,23 +554,24 @@ func opShiftV32(c *CPU, i *inst) {
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
-// CRC32 instructions take and return the raw (non-inverted) accumulator;
-// hash/crc32's Update inverts on entry and exit, so undo that.
-func crcUpdate(tab *crc32.Table, acc uint32, v uint64, n int) uint32 {
-	var b [8]byte
+// CRC32 instructions take and return the raw (non-inverted) accumulator.
+// Direct register table lookup avoids constructing a byte slice and escaping
+// into hash/crc32.Update on every single 1/2/4/8-byte CRC instruction.
+func crcStep(tab *crc32.Table, acc uint32, v uint64, n int) uint32 {
 	for k := 0; k < n; k++ {
-		b[k] = byte(v >> (8 * k))
+		acc = tab[byte(acc)^byte(v)] ^ (acc >> 8)
+		v >>= 8
 	}
-	return ^crc32.Update(^acc, tab, b[:n])
+	return acc
 }
 
 func opCrc32(c *CPU, i *inst) {
-	c.R[i.rd] = uint64(crcUpdate(crc32.IEEETable, uint32(c.R[i.rn]), c.R[i.rm], int(i.sz)))
+	c.R[i.rd] = uint64(crcStep(crc32.IEEETable, uint32(c.R[i.rn]), c.R[i.rm], int(i.sz)))
 	c.PC += 4
 }
 
 func opCrc32c(c *CPU, i *inst) {
-	c.R[i.rd] = uint64(crcUpdate(crc32cTable, uint32(c.R[i.rn]), c.R[i.rm], int(i.sz)))
+	c.R[i.rd] = uint64(crcStep(crc32cTable, uint32(c.R[i.rn]), c.R[i.rm], int(i.sz)))
 	c.PC += 4
 }
 

@@ -1,8 +1,9 @@
 // Package memory manages the guest virtual address space: a page-granular
-// region allocator backing the mmap/munmap/mprotect/brk syscalls and the
-// loader's segment placement. It mirrors unidbg's allocator (a monotonic
-// MMAP_BASE with a free list), but only tracks address ranges + protection —
-// the actual bytes live in the CPU backend's memory. Pure Go, unit-tested.
+// region allocator backing the mmap/munmap/mprotect syscalls, JNI scratch
+// buffers, and the loader's segment placement. It combines a monotonic
+// high-water cursor with first-fit free-gap reclamation below mmapTop so
+// repeated mmap/munmap cycles reuse freed virtual address holes instead of
+// marching monotonically into neighboring arenas. Pure Go, unit-tested.
 package memory
 
 import (
@@ -14,8 +15,7 @@ const (
 	PageSize = 0x1000
 	// MmapBase matches unidbg's default ARM64 mmap base so guest pointers land
 	// in the same range the original .so was reverse-engineered against.
-	MmapBase = 0x40000000
-	// StackBase / StackSize match unidbg's ARM64 defaults.
+	MmapBase     = 0x40000000
 	StackTopBase = 0x7ffff0000000
 	StackSize    = 0x80000 // 512 KiB
 )
@@ -40,70 +40,134 @@ func NewSpace() *Space { return &Space{mmapTop: MmapBase} }
 
 func pageUp(x uint64) uint64 { return (x + PageSize - 1) &^ (PageSize - 1) }
 
-// Map reserves an explicit fixed range (used by the loader for PT_LOAD
-// segments at their bias). Errors on overlap.
+// Map reserves an explicit fixed range (used by MAP_FIXED or segment placement).
+// Errors on overlap.
 func (s *Space) Map(addr, size uint64, prot int, desc string) error {
 	addr &^= PageSize - 1
 	size = pageUp(size)
 	if size == 0 {
 		return fmt.Errorf("memory: zero-size map at 0x%x", addr)
 	}
-	for _, r := range s.regions {
-		if addr < r.End() && r.Addr < addr+size {
-			return fmt.Errorf("memory: map 0x%x+0x%x overlaps %s@0x%x", addr, size, r.Desc, r.Addr)
-		}
+	idx := sort.Search(len(s.regions), func(i int) bool { return s.regions[i].End() > addr })
+	if idx < len(s.regions) && s.regions[idx].Addr < addr+size {
+		r := s.regions[idx]
+		return fmt.Errorf("memory: map 0x%x+0x%x overlaps %s@0x%x", addr, size, r.Desc, r.Addr)
 	}
-	s.insert(Region{addr, size, prot, desc})
+	s.insertAt(idx, Region{addr, size, prot, desc})
 	return nil
 }
 
-// Mmap allocates size bytes at the next free MMAP_BASE-relative address,
-// returning the base. Mirrors unidbg's anonymous mmap path.
+// Mmap allocates size bytes in the mmap arena, reusing the first free gap of at
+// least size bytes in [MmapBase, mmapTop) before advancing mmapTop.
 func (s *Space) Mmap(size uint64, prot int, desc string) uint64 {
 	size = pageUp(size)
-	addr := s.mmapTop
-	s.mmapTop += size
-	s.insert(Region{addr, size, prot, desc})
+	if size == 0 {
+		size = PageSize
+	}
+
+	cursor := uint64(MmapBase)
+	idx := sort.Search(len(s.regions), func(i int) bool { return s.regions[i].End() > MmapBase })
+	for i := idx; i < len(s.regions); i++ {
+		r := s.regions[i]
+		if r.Addr >= s.mmapTop {
+			if s.mmapTop > cursor && s.mmapTop-cursor >= size {
+				s.insertAt(i, Region{cursor, size, prot, desc})
+				return cursor
+			}
+			// Do not collide with any fixed region mapped at or above mmapTop.
+			if cursor+size <= r.Addr {
+				if cursor < s.mmapTop {
+					cursor = s.mmapTop
+				}
+				if cursor+size <= r.Addr {
+					s.mmapTop = cursor + size
+					s.insertAt(i, Region{cursor, size, prot, desc})
+					return cursor
+				}
+			}
+			cursor = r.End()
+			continue
+		}
+		if r.Addr > cursor && r.Addr-cursor >= size {
+			s.insertAt(i, Region{cursor, size, prot, desc})
+			return cursor
+		}
+		if r.End() > cursor {
+			cursor = r.End()
+		}
+	}
+
+	if s.mmapTop > cursor && s.mmapTop-cursor >= size {
+		s.insertSorted(Region{cursor, size, prot, desc})
+		return cursor
+	}
+	if cursor < s.mmapTop {
+		cursor = s.mmapTop
+	}
+	addr := cursor
+	s.mmapTop = addr + size
+	s.insertSorted(Region{addr, size, prot, desc})
 	return addr
 }
 
-// Munmap releases [addr,addr+size). Partial unmaps split the region.
+// Munmap releases [addr, addr+size). Partial unmaps split the region. If the
+// unmapped range sat at the very top of the arena, mmapTop shrinks back to the
+// highest remaining arena region.
 func (s *Space) Munmap(addr, size uint64) {
 	addr &^= PageSize - 1
 	size = pageUp(size)
+	if size == 0 {
+		return
+	}
 	end := addr + size
-	var out []Region
+	out := make([]Region, 0, len(s.regions)+1)
 	for _, r := range s.regions {
-		if addr >= r.End() || end <= r.Addr { // disjoint
+		if addr >= r.End() || end <= r.Addr {
 			out = append(out, r)
 			continue
 		}
-		if r.Addr < addr { // keep head
+		if r.Addr < addr {
 			out = append(out, Region{r.Addr, addr - r.Addr, r.Prot, r.Desc})
 		}
-		if end < r.End() { // keep tail
+		if end < r.End() {
 			out = append(out, Region{end, r.End() - end, r.Prot, r.Desc})
 		}
 	}
 	s.regions = out
-	s.sortRegions()
 }
 
-// Protect changes protection over a range that must already be mapped.
+// Protect changes protection over a range that must already be mapped. If
+// [addr, end) covers only a sub-slice of an existing region, the region is
+// split cleanly so page-granular mprotect calls work as on Linux.
 func (s *Space) Protect(addr, size uint64, prot int) error {
 	addr &^= PageSize - 1
-	end := addr + pageUp(size)
+	size = pageUp(size)
+	if size == 0 {
+		return nil
+	}
+	end := addr + size
 	hit := false
-	for i := range s.regions {
-		r := &s.regions[i]
-		if r.Addr >= addr && r.End() <= end {
-			r.Prot = prot
-			hit = true
+	out := make([]Region, 0, len(s.regions)+2)
+	for _, r := range s.regions {
+		if addr >= r.End() || end <= r.Addr {
+			out = append(out, r)
+			continue
+		}
+		hit = true
+		if r.Addr < addr {
+			out = append(out, Region{r.Addr, addr - r.Addr, r.Prot, r.Desc})
+		}
+		lo := max(r.Addr, addr)
+		hi := min(r.End(), end)
+		out = append(out, Region{lo, hi - lo, prot, r.Desc})
+		if r.End() > end {
+			out = append(out, Region{end, r.End() - end, r.Prot, r.Desc})
 		}
 	}
 	if !hit {
-		return fmt.Errorf("memory: mprotect 0x%x+0x%x covers no full region", addr, size)
+		return fmt.Errorf("memory: mprotect 0x%x+0x%x covers no mapped region", addr, size)
 	}
+	s.regions = out
 	return nil
 }
 
@@ -118,24 +182,21 @@ func (s *Space) Find(addr uint64) (Region, bool) {
 
 func (s *Space) Regions() []Region { return s.regions }
 
-// MmapTop returns the allocator's monotonic high-water cursor. Paired with
-// SetLayout for state snapshots (rewind a reused emulator's address space).
 func (s *Space) MmapTop() uint64 { return s.mmapTop }
 
-// SetLayout replaces the region table and mmap cursor wholesale — used by the
-// emulator's Restore to rewind the guest address space to a prior snapshot.
-// The caller is responsible for (un)mapping the actual backend pages to match.
 func (s *Space) SetLayout(regions []Region, mmapTop uint64) {
 	s.regions = append([]Region(nil), regions...)
 	s.mmapTop = mmapTop
-	s.sortRegions()
-}
-
-func (s *Space) insert(r Region) {
-	s.regions = append(s.regions, r)
-	s.sortRegions()
-}
-
-func (s *Space) sortRegions() {
 	sort.Slice(s.regions, func(i, j int) bool { return s.regions[i].Addr < s.regions[j].Addr })
+}
+
+func (s *Space) insertSorted(r Region) {
+	idx := sort.Search(len(s.regions), func(i int) bool { return s.regions[i].Addr > r.Addr })
+	s.insertAt(idx, r)
+}
+
+func (s *Space) insertAt(idx int, r Region) {
+	s.regions = append(s.regions, Region{})
+	copy(s.regions[idx+1:], s.regions[idx:])
+	s.regions[idx] = r
 }

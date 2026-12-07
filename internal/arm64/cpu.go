@@ -56,7 +56,8 @@ type CPU struct {
 
 	// Instructions retired since the CPU was created; also CNTVCT_EL0, which
 	// keeps guest time deterministic.
-	icount uint64
+	icount   uint64
+	batchEnd uint64
 
 	stopReq   atomic.Bool
 	codeHooks []*codeHook
@@ -125,6 +126,7 @@ func (c *CPU) RestoreContext(x *Context) {
 	c.TPIDR, c.TPIDRRO = x.TPIDR, x.TPIDRRO
 	c.exclAddr, c.exclVal, c.exclVal2, c.exclSize, c.exclValid = x.exclAddr, x.exclVal, x.exclVal2, x.exclSize, x.exclValid
 	c.icount = x.icount
+	c.batchEnd = 0
 }
 
 // X / SetX access X0..X30 (31 = SP).
@@ -181,6 +183,7 @@ func (c *CPU) Release() {
 func (c *CPU) AddCodeHook(begin, end uint64, fn func(addr uint64, size uint32)) func() {
 	h := &codeHook{begin, end, fn}
 	c.codeHooks = append(c.codeHooks, h)
+	c.batchEnd = 0 // break out of any active unhooked fast batch immediately
 	return func() {
 		out := make([]*codeHook, 0, len(c.codeHooks))
 		for _, x := range c.codeHooks {
@@ -272,43 +275,51 @@ func (c *CPU) Run(until, count uint64) (err error) {
 		if batch > limit {
 			batch = limit
 		}
-		for c.icount < batch {
-			pc := c.PC
-			if pc == until {
-				return nil
-			}
-			// One test covers both the alignment check and the fetch-cache
-			// check. Alignment has to be checked per instruction because PC can
-			// be set from outside (CallOffset, Hook.SetPC, RestoreContext) as
-			// well as by a branch: the decoded-instruction array is indexed by
-			// pc>>2 while the encoding is read from byte offset pc&0xfff, so a
-			// misaligned PC would cache a garbage decode in the slot belonging
-			// to the aligned address and, near a page end, index past the page.
-			if (pc&3)|((pc>>PageBits)^m.fetchVPN) != 0 {
-				if pc&3 != 0 {
-					return &cpuError{fmt.Sprintf("misaligned instruction address 0x%x", pc)}
-				}
-				c.fetch(pc)
-			}
-			if len(c.codeHooks) != 0 {
-				c.callCodeHooks(pc)
-				if c.stopReq.Load() {
+		c.batchEnd = batch
+		if len(c.codeHooks) == 0 {
+			for c.icount < c.batchEnd {
+				pc := c.PC
+				if pc == until {
 					return nil
 				}
-				if c.PC != pc {
-					continue
-				}
-				// the hook may have invalidated the fetch cache
-				if pc>>PageBits != m.fetchVPN {
+				if (pc&3)|((pc>>PageBits)^m.fetchVPN) != 0 {
+					if pc&3 != 0 {
+						return &cpuError{fmt.Sprintf("misaligned instruction address 0x%x", pc)}
+					}
 					c.fetch(pc)
 				}
+				in := &m.fetchCode.insts[(pc>>2)&(PageSize/4-1)]
+				in.fn(c, in)
+				c.icount++
 			}
-			in := &m.fetchCode.insts[(pc>>2)&(PageSize/4-1)]
-			if in.fn == nil {
-				decodeAt(in, m.fetchCode, pc)
+		} else {
+			for c.icount < c.batchEnd {
+				pc := c.PC
+				if pc == until {
+					return nil
+				}
+				if (pc&3)|((pc>>PageBits)^m.fetchVPN) != 0 {
+					if pc&3 != 0 {
+						return &cpuError{fmt.Sprintf("misaligned instruction address 0x%x", pc)}
+					}
+					c.fetch(pc)
+				}
+				if len(c.codeHooks) != 0 {
+					c.callCodeHooks(pc)
+					if c.stopReq.Load() {
+						return nil
+					}
+					if c.PC != pc {
+						continue
+					}
+					if pc>>PageBits != m.fetchVPN {
+						c.fetch(pc)
+					}
+				}
+				in := &m.fetchCode.insts[(pc>>2)&(PageSize/4-1)]
+				in.fn(c, in)
+				c.icount++
 			}
-			in.fn(c, in)
-			c.icount++
 		}
 		if c.icount >= limit {
 			return nil
@@ -338,7 +349,7 @@ func (c *CPU) fetch(pc uint64) {
 	}
 	p := m.guestPage(MemFetch, pc, 4, 0)
 	if p.code == nil {
-		p.code = &codePage{pg: p}
+		p.code = newCodePage(p)
 		if e := &m.wtlb[vpn&tlbMask]; e.vpn == vpn {
 			e.vpn = noVPN // stores to this page must now drop the decoded code
 		}
@@ -398,12 +409,19 @@ type inst struct {
 	sz   uint8
 }
 
-func decodeAt(in *inst, cp *codePage, pc uint64) {
+var blankInsts [PageSize / 4]inst
+
+func newCodePage(p *page) *codePage {
+	return &codePage{pg: p, insts: blankInsts}
+}
+
+func opDecode(c *CPU, in *inst) {
 	*in = inst{}
-	decode(in, cp.raw(pc), pc)
+	decode(in, c.Mem.fetchCode.raw(c.PC), c.PC)
 	if in.fn == nil {
 		in.fn = opUndef
 	}
+	in.fn(c, in)
 }
 
 func opUndef(c *CPU, i *inst) {
@@ -420,6 +438,9 @@ func opUndef(c *CPU, i *inst) {
 var condTab [16]uint16
 
 func init() {
+	for i := range blankInsts {
+		blankInsts[i].fn = opDecode
+	}
 	for f := 0; f < 16; f++ {
 		n, z, cf, v := f&8 != 0, f&4 != 0, f&2 != 0, f&1 != 0
 		base := [8]bool{z, cf, n, v, cf && !z, n == v, !z && n == v, true}

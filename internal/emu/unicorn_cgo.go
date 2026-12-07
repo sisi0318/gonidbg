@@ -165,42 +165,36 @@ func ucErr(op string, e C.uc_err) error {
 	return fmt.Errorf("emu: %s: %s", op, C.GoString(C.ucs_strerror(e)))
 }
 
+var ucXRegs = [31]C.int{
+	C.UC_ARM64_REG_X0, C.UC_ARM64_REG_X1, C.UC_ARM64_REG_X2, C.UC_ARM64_REG_X3,
+	C.UC_ARM64_REG_X4, C.UC_ARM64_REG_X5, C.UC_ARM64_REG_X6, C.UC_ARM64_REG_X7,
+	C.UC_ARM64_REG_X8, C.UC_ARM64_REG_X9, C.UC_ARM64_REG_X10, C.UC_ARM64_REG_X11,
+	C.UC_ARM64_REG_X12, C.UC_ARM64_REG_X13, C.UC_ARM64_REG_X14, C.UC_ARM64_REG_X15,
+	C.UC_ARM64_REG_X16, C.UC_ARM64_REG_X17, C.UC_ARM64_REG_X18, C.UC_ARM64_REG_X19,
+	C.UC_ARM64_REG_X20, C.UC_ARM64_REG_X21, C.UC_ARM64_REG_X22, C.UC_ARM64_REG_X23,
+	C.UC_ARM64_REG_X24, C.UC_ARM64_REG_X25, C.UC_ARM64_REG_X26, C.UC_ARM64_REG_X27,
+	C.UC_ARM64_REG_X28, C.UC_ARM64_REG_X29, C.UC_ARM64_REG_X30,
+}
+
+var ucDRegs = [8]C.int{
+	C.UC_ARM64_REG_D0, C.UC_ARM64_REG_D1, C.UC_ARM64_REG_D2, C.UC_ARM64_REG_D3,
+	C.UC_ARM64_REG_D4, C.UC_ARM64_REG_D5, C.UC_ARM64_REG_D6, C.UC_ARM64_REG_D7,
+}
+
 func regMap(r Reg) C.int {
-	switch r {
-	case RegX0:
-		return C.UC_ARM64_REG_X0
-	case RegX1:
-		return C.UC_ARM64_REG_X1
-	case RegX2:
-		return C.UC_ARM64_REG_X2
-	case RegX3:
-		return C.UC_ARM64_REG_X3
-	case RegX4:
-		return C.UC_ARM64_REG_X4
-	case RegX5:
-		return C.UC_ARM64_REG_X5
-	case RegX6:
-		return C.UC_ARM64_REG_X6
-	case RegX7:
-		return C.UC_ARM64_REG_X7
-	case RegX8:
-		return C.UC_ARM64_REG_X8
-	case RegX9:
-		return C.UC_ARM64_REG_X9
-	case RegX10:
-		return C.UC_ARM64_REG_X10
-	case RegX23:
-		return C.UC_ARM64_REG_X23
-	case RegSP:
+	switch {
+	case r >= RegX0 && r <= RegX30:
+		return ucXRegs[r-RegX0]
+	case r == RegSP:
 		return C.UC_ARM64_REG_SP
-	case RegPC:
+	case r == RegPC:
 		return C.UC_ARM64_REG_PC
-	case RegLR:
-		return C.UC_ARM64_REG_X30
-	case RegNZCV:
+	case r == RegNZCV:
 		return C.UC_ARM64_REG_NZCV
-	case RegTPIDR_EL0:
+	case r == RegTPIDR_EL0:
 		return C.UC_ARM64_REG_TPIDR_EL0
+	case r >= RegD0 && r <= RegD7:
+		return ucDRegs[r-RegD0]
 	default:
 		return C.UC_ARM64_REG_INVALID
 	}
@@ -225,6 +219,14 @@ func (b *unicornBackend) ReadGPRegs() ([34]uint64, error) {
 	var out [34]uint64
 	if e := C.ucs_read_gpregs(b.e, (*C.uint64_t)(unsafe.Pointer(&out[0]))); e != C.UC_ERR_OK {
 		return out, ucErr("read_gpregs", e)
+	}
+	return out, nil
+}
+
+func (b *unicornBackend) ReadVecRegs() ([32][2]uint64, error) {
+	var out [32][2]uint64
+	if e := C.ucs_read_vecregs(b.e, (*C.uint64_t)(unsafe.Pointer(&out[0][0]))); e != C.UC_ERR_OK {
+		return out, ucErr("read_vecregs", e)
 	}
 	return out, nil
 }
@@ -337,6 +339,26 @@ func (b *unicornBackend) Start(begin, until uint64) error {
 		return ucErr("emu_start", e)
 	}
 	return nil
+}
+
+func (b *unicornBackend) FastCall(addr, until uint64, args []uint64) (uint64, uint64, error) {
+	if b.depth.Add(1) == 1 && b.pendingFlush.Swap(false) {
+		_ = b.FlushCache()
+	}
+	defer b.depth.Add(-1)
+	var aptr *C.uint64_t
+	n := len(args)
+	if n > 8 {
+		n = 8
+	}
+	if n > 0 {
+		aptr = (*C.uint64_t)(unsafe.Pointer(&args[0]))
+	}
+	var x0, pc C.uint64_t
+	if e := C.ucs_fast_call(b.e, C.uint64_t(addr), C.uint64_t(until), aptr, C.int(n), &x0, &pc); e != C.UC_ERR_OK {
+		return uint64(x0), uint64(pc), ucErr("emu_start", e)
+	}
+	return uint64(x0), uint64(pc), nil
 }
 
 func (b *unicornBackend) StartCount(begin, until, count uint64) error {

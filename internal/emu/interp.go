@@ -28,50 +28,50 @@ func (b *interpBackend) CodeHooksSupported() bool { return true }
 
 func (b *interpBackend) RegRead(r Reg) (uint64, error) {
 	c := b.c
-	switch r {
-	case RegSP:
+	switch {
+	case r >= RegX0 && r <= RegX30:
+		return c.X(int(r - RegX0)), nil
+	case r == RegSP:
 		return c.SP(), nil
-	case RegPC:
+	case r == RegPC:
 		return c.PC, nil
-	case RegLR:
-		return c.X(30), nil
-	case RegNZCV:
+	case r == RegNZCV:
 		return uint64(c.NZCV), nil
-	case RegTPIDR_EL0:
+	case r == RegTPIDR_EL0:
 		return c.TPIDR, nil
-	case RegX23:
-		return c.X(23), nil
-	default:
-		if r >= RegX0 && r <= RegX10 {
-			return c.X(int(r - RegX0)), nil
-		}
+	case r >= RegD0 && r <= RegD7:
+		return c.V[r-RegD0][0], nil
 	}
 	return 0, fmt.Errorf("emu(interp): reg_read: bad register id %d", int(r))
 }
 
 func (b *interpBackend) RegWrite(r Reg, val uint64) error {
 	c := b.c
-	switch r {
-	case RegSP:
+	switch {
+	case r >= RegX0 && r <= RegX30:
+		c.SetX(int(r-RegX0), val)
+	case r == RegSP:
 		c.SetSP(val)
-	case RegPC:
+	case r == RegPC:
 		c.PC = val
-	case RegLR:
-		c.SetX(30, val)
-	case RegNZCV:
+	case r == RegNZCV:
 		c.NZCV = uint32(val) & 0xf0000000
-	case RegTPIDR_EL0:
+	case r == RegTPIDR_EL0:
 		c.TPIDR = val
-	case RegX23:
-		c.SetX(23, val)
+	case r >= RegD0 && r <= RegD7:
+		c.V[r-RegD0] = arm64.Vec{val, 0}
 	default:
-		if r >= RegX0 && r <= RegX10 {
-			c.SetX(int(r-RegX0), val)
-			return nil
-		}
 		return fmt.Errorf("emu(interp): reg_write: bad register id %d", int(r))
 	}
 	return nil
+}
+
+func (b *interpBackend) ReadVecRegs() ([32][2]uint64, error) {
+	var out [32][2]uint64
+	for i, v := range b.c.V {
+		out[i] = [2]uint64{v[0], v[1]}
+	}
+	return out, nil
 }
 
 func (b *interpBackend) ReadGPRegs() ([34]uint64, error) {
@@ -154,6 +154,23 @@ func (b *interpBackend) HookMemWrite(start, end uint64, fn func(Backend, uint64,
 
 func (b *interpBackend) Start(begin, until uint64) error { return b.StartCount(begin, until, 0) }
 
+func (b *interpBackend) FastCall(addr, until uint64, args []uint64) (uint64, uint64, error) {
+	c := b.c
+	n := len(args)
+	if n > 8 {
+		n = 8
+	}
+	for i := 0; i < n; i++ {
+		c.SetX(i, args[i])
+	}
+	c.SetX(30, until)
+	c.PC = addr
+	if err := c.Run(until, 0); err != nil {
+		return 0, c.PC, fmt.Errorf("emu(interp): %w", err)
+	}
+	return c.X(0), c.PC, nil
+}
+
 func (b *interpBackend) StartCount(begin, until, count uint64) error {
 	b.c.PC = begin
 	if err := b.c.Run(until, count); err != nil {
@@ -178,6 +195,23 @@ func (b *interpBackend) RestoreContext(ctx CPUContext) error {
 		return fmt.Errorf("emu(interp): invalid CPU context")
 	}
 	b.c.RestoreContext(c.x)
+	return nil
+}
+
+type interpMemSnap struct{ s *arm64.MemSnapshot }
+
+func (m *interpMemSnap) Free() { m.s = nil }
+
+func (b *interpBackend) SnapshotMem() (MemSnapshot, error) {
+	return &interpMemSnap{s: b.c.Mem.SnapshotPages()}, nil
+}
+
+func (b *interpBackend) RestoreMem(ms MemSnapshot) error {
+	im, ok := ms.(*interpMemSnap)
+	if !ok || im.s == nil {
+		return fmt.Errorf("emu(interp): invalid memory snapshot")
+	}
+	b.c.Mem.RestorePages(im.s)
 	return nil
 }
 

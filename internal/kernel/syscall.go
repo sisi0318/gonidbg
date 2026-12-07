@@ -2,18 +2,18 @@
 // SVC instruction. The CPU backend's interrupt hook calls Dispatch, which
 // reads x8 (syscall number) + x0..x5 (args) and writes the result back to x0 —
 // exactly what unidbg's ARM64SyscallHandler does.
-//
-// the target .so does not issue syscalls directly; the *bionic libc* we
-// emulate does, on its behalf. So the set that actually fires is "whatever
-// libc.so/libm.so touch during JNI_OnLoad + the target call" — a few dozen, not
-// the full table. Numbers below are the AArch64 (asm-generic) ABI.
 package kernel
 
 import (
 	crand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -24,12 +24,23 @@ import (
 // BrkBase is the guest program-break heap origin (clear of modules/mmap arena).
 const BrkBase = 0x30000000
 
-// AArch64 syscall numbers (asm-generic unistd). Only the ones unidbg's handler
-// implements / that bionic is likely to invoke on the call path are listed.
+// AArch64 syscall numbers (asm-generic unistd).
 const (
 	SYS_getcwd            = 17
-	SYS_mkdirat           = 34
+	SYS_eventfd2          = 19
+	SYS_epoll_create1     = 20
+	SYS_epoll_ctl         = 21
+	SYS_epoll_pwait       = 22
+	SYS_dup               = 23
+	SYS_dup3              = 24
+	SYS_fcntl             = 25
 	SYS_ioctl             = 29
+	SYS_mkdirat           = 34
+	SYS_unlinkat          = 35
+	SYS_renameat          = 38
+	SYS_statfs            = 43
+	SYS_fstatfs           = 44
+	SYS_ftruncate         = 46
 	SYS_faccessat         = 48
 	SYS_openat            = 56
 	SYS_close             = 57
@@ -38,12 +49,17 @@ const (
 	SYS_lseek             = 62
 	SYS_read              = 63
 	SYS_write             = 64
+	SYS_readv             = 65
 	SYS_writev            = 66
 	SYS_pread64           = 67
+	SYS_pwrite64          = 68
+	SYS_pselect6          = 72
 	SYS_ppoll             = 73
 	SYS_readlinkat        = 78
 	SYS_newfstatat        = 79
 	SYS_fstat             = 80
+	SYS_fsync             = 82
+	SYS_fdatasync         = 83
 	SYS_exit              = 93
 	SYS_exit_group        = 94
 	SYS_set_tid_address   = 96
@@ -51,21 +67,42 @@ const (
 	SYS_set_robust_list   = 99
 	SYS_nanosleep         = 101
 	SYS_clock_gettime     = 113
-	SYS_gettimeofday      = 169
-	SYS_sched_yield       = 124
+	SYS_clock_getres      = 114
+	SYS_clock_nanosleep   = 115
+	SYS_ptrace            = 117
 	SYS_sched_getaffinity = 123
+	SYS_sched_yield       = 124
 	SYS_kill              = 129
+	SYS_tkill             = 130
+	SYS_tgkill            = 131
 	SYS_rt_sigaction      = 134
 	SYS_rt_sigprocmask    = 135
 	SYS_rt_sigtimedwait   = 137
-	SYS_tgkill            = 131
+	SYS_getresuid         = 148
+	SYS_getresgid         = 150
+	SYS_times             = 153
+	SYS_getpgid           = 155
+	SYS_getsid            = 156
 	SYS_uname             = 160
+	SYS_getrusage         = 165
+	SYS_prctl             = 167
+	SYS_gettimeofday      = 169
 	SYS_getpid            = 172
 	SYS_getppid           = 173
 	SYS_getuid            = 174
 	SYS_geteuid           = 175
+	SYS_getgid            = 176
+	SYS_getegid           = 177
 	SYS_gettid            = 178
 	SYS_sysinfo           = 179
+	SYS_socket            = 198
+	SYS_bind              = 200
+	SYS_connect           = 203
+	SYS_getsockname       = 204
+	SYS_sendto            = 206
+	SYS_recvfrom          = 207
+	SYS_setsockopt        = 208
+	SYS_getsockopt        = 209
 	SYS_brk               = 214
 	SYS_munmap            = 215
 	SYS_mremap            = 216
@@ -73,29 +110,48 @@ const (
 	SYS_mmap              = 222
 	SYS_mprotect          = 226
 	SYS_madvise           = 233
-	SYS_prctl             = 167
 	SYS_prlimit64         = 261
+	SYS_renameat2         = 276
 	SYS_getrandom         = 278
 	SYS_statx             = 291
-	// sockets (bionic on android routes these as real syscalls)
-	SYS_socket  = 198
-	SYS_connect = 203
 )
 
 // errno values (negated on return per Linux convention).
 const (
-	ENOSYS = 38
-	EPERM  = 1
-	EBADF  = 9
-	ENOENT = 2
-	EFAULT = 14
-	EINVAL = 22
-	ERANGE = 34
+	EPERM   = 1
+	ENOENT  = 2
+	EBADF   = 9
+	EAGAIN  = 11
+	ENOMEM  = 12
+	EACCES  = 13
+	EFAULT  = 14
+	EEXIST  = 17
+	ENOTDIR = 20
+	EISDIR  = 21
+	EINVAL  = 22
+	ESPIPE  = 29
+	EPIPE   = 32
+	ERANGE  = 34
+	ENOSYS  = 38
 )
 
-// maxRWLen is Linux's MAX_RW_COUNT: the kernel silently clamps read/write/
-// getrandom counts to this rather than honouring an absurd guest-supplied size.
+// maxRWLen is Linux's MAX_RW_COUNT.
 const maxRWLen = 0x7ffff000
+
+const atFDCWD = -100
+
+// file kinds in the open-file table.
+const (
+	fkNormal = iota
+	fkNull
+	fkZero
+	fkRandom
+	fkDir
+	fkPipeR
+	fkPipeW
+	fkEvent
+	fkEpoll
+)
 
 // Context is the state a syscall handler operates on.
 type Context struct {
@@ -103,34 +159,40 @@ type Context struct {
 	Mem     *memory.Space
 	VFS     *vfs.VFS
 	Pid     int
+	Tid     int // active thread id (0 = Pid)
 	Verbose bool
+	Strace  io.Writer // optional clean strace logger (independent of Verbose)
 	// Epoch, if non-zero, pins gettimeofday/clock_gettime to this fixed Unix time
-	// (seconds) instead of the host clock — for deterministic, reproducible runs
-	// (reverse-engineering: the same inputs must yield the same signature).
+	// (seconds) instead of the host clock — for deterministic, reproducible runs.
 	Epoch int64
-	// RandSeed, if non-zero, pins getrandom to a ChaCha8 stream seeded with it
-	// instead of host entropy — the same determinism trade-off as Epoch, for
-	// replaying a run whose guest nonces must come out identical. The stream
-	// position is part of Snapshot/Restore, so a rewound instance re-issues the
-	// same bytes.
+	// RandSeed, if non-zero, pins getrandom (and /dev/urandom) to a ChaCha8
+	// stream seeded with it instead of host entropy.
 	RandSeed int64
 
 	brkCur   uint64 // current program break (0 = uninitialized)
 	Exited   bool   // guest called exit/exit_group
 	ExitCode int
 
-	files  map[int32]*openFile
-	nextFd int32
-	wfiles map[string][]byte // writable in-memory FS overlay (e.g. /mssdk/ml/*)
-	dirs   map[string]bool   // directories created via mkdirat
-	rng    *rand.ChaCha8     // pinned getrandom stream; nil unless RandSeed is set
+	files      map[int32]*openFile
+	nextFd     int32
+	pipes      map[int][]byte
+	nextPipeID int
+	wfiles     map[string][]byte // writable in-memory FS overlay
+	deleted    map[string]bool   // unlinked paths
+	dirs       map[string]bool   // directories created via mkdirat
+	unimpl     map[uint64]int    // counts of unimplemented syscall numbers hit
+	rng        *rand.ChaCha8     // pinned getrandom stream; nil unless RandSeed is set
 }
 
-// randRead fills buf with host entropy, or with the pinned ChaCha8 stream when
-// RandSeed is set. The previous implementation iterated seed = seed*31+7 over a
-// byte, which has period 16 (31^8 == 1 mod 256 and the affine sum is 128), so a
-// 32-byte nonce was one 16-byte block repeated and a 16-byte key had 256
-// possible values — enough for a target's entropy check to notice.
+// UnimplementedHits returns a copy of unimplemented syscall numbers and hit counts.
+func (c *Context) UnimplementedHits() map[uint64]int {
+	out := make(map[uint64]int, len(c.unimpl))
+	for k, v := range c.unimpl {
+		out[k] = v
+	}
+	return out
+}
+
 func (c *Context) randRead(buf []byte) error {
 	if c.RandSeed == 0 {
 		_, err := crand.Read(buf)
@@ -149,6 +211,10 @@ type openFile struct {
 	path     string
 	data     []byte // read-only snapshot (VFS files)
 	pos      int64
+	flags    uint32
+	kind     int
+	pipeID   int
+	eventVal uint64
 	writable bool // backed by Context.wfiles[path]
 }
 
@@ -160,43 +226,50 @@ func (c *Context) fdTable() map[int32]*openFile {
 	return c.files
 }
 
-// State is the mutable per-run kernel state that accumulates across guest calls:
-// the program break, the exit latch, the fd table, the writable-FS overlay, and
-// created dirs. Snapshot captures it right after boot/init; Restore rewinds it,
-// so a reused emulator starts every call from the same kernel state a freshly
-// booted process would have (part of the emulator's Snapshot/Restore).
+func (c *Context) allocFd(of *openFile) int32 {
+	t := c.fdTable()
+	for {
+		fd := c.nextFd
+		c.nextFd++
+		if fd < 3 {
+			fd = 100
+			c.nextFd = 101
+		}
+		if _, busy := t[fd]; !busy {
+			t[fd] = of
+			return fd
+		}
+	}
+}
+
+// State is the mutable per-run kernel state captured by Snapshot and rewound by Restore.
 type State struct {
-	brkCur   uint64
-	exited   bool
-	exitCode int
-	nextFd   int32
-	files    map[int32]*openFile
-	wfiles   map[string][]byte
-	dirs     map[string]bool
-	rng      []byte // marshalled ChaCha8 position; nil when getrandom isn't pinned
+	brkCur     uint64
+	exited     bool
+	exitCode   int
+	nextFd     int32
+	files      map[int32]*openFile
+	pipes      map[int][]byte
+	nextPipeID int
+	wfiles     map[string][]byte
+	deleted    map[string]bool
+	dirs       map[string]bool
+	rng        []byte
 }
 
 // Snapshot deep-copies the mutable kernel state.
 func (c *Context) Snapshot() State {
-	st := State{brkCur: c.brkCur, exited: c.Exited, exitCode: c.ExitCode, nextFd: c.nextFd}
-	if c.files != nil {
-		st.files = make(map[int32]*openFile, len(c.files))
-		for k, v := range c.files {
-			f := *v // copy pos/path/writable; data is a read-only snapshot (shared)
-			st.files[k] = &f
-		}
-	}
-	if c.wfiles != nil {
-		st.wfiles = make(map[string][]byte, len(c.wfiles))
-		for k, v := range c.wfiles {
-			st.wfiles[k] = append([]byte(nil), v...)
-		}
-	}
-	if c.dirs != nil {
-		st.dirs = make(map[string]bool, len(c.dirs))
-		for k, v := range c.dirs {
-			st.dirs[k] = v
-		}
+	st := State{
+		brkCur:     c.brkCur,
+		exited:     c.Exited,
+		exitCode:   c.ExitCode,
+		nextFd:     c.nextFd,
+		nextPipeID: c.nextPipeID,
+		files:      copyFiles(c.files),
+		pipes:      copyPipes(c.pipes),
+		wfiles:     copyWfiles(c.wfiles),
+		deleted:    copyBoolMap(c.deleted),
+		dirs:       copyBoolMap(c.dirs),
 	}
 	if c.rng != nil {
 		st.rng, _ = c.rng.MarshalBinary()
@@ -204,10 +277,7 @@ func (c *Context) Snapshot() State {
 	return st
 }
 
-// BrkTop returns the page-aligned top of the currently mapped program break
-// (BrkBase when brk was never grown). The emulator snapshots [BrkBase, BrkTop)
-// as writable memory, since the brk heap is backed on the CPU engine directly
-// and isn't tracked in the mmap-arena allocator.
+// BrkTop returns the page-aligned top of the currently mapped program break.
 func (c *Context) BrkTop() uint64 { return brkTopOf(c.brkCur) }
 
 func brkTopOf(brkCur uint64) uint64 {
@@ -217,12 +287,8 @@ func brkTopOf(brkCur uint64) uint64 {
 	return BrkBase
 }
 
-// Restore rewinds the mutable kernel state to a prior Snapshot (clearing the
-// exit latch, program break, fd table, and FS overlay accumulated since).
+// Restore rewinds the mutable kernel state to a prior Snapshot.
 func (c *Context) Restore(st State) {
-	// Release brk pages grown since the snapshot so a later brk() can re-map them
-	// cleanly — sysBrk maps pages on growth, and re-mapping a still-mapped page
-	// fails, which would silently break the guest allocator on a reused instance.
 	if cur, tgt := c.BrkTop(), brkTopOf(st.brkCur); cur > tgt {
 		_ = c.B.MemUnmap(tgt, cur-tgt)
 	}
@@ -230,13 +296,18 @@ func (c *Context) Restore(st State) {
 	c.Exited = st.exited
 	c.ExitCode = st.exitCode
 	c.nextFd = st.nextFd
+	c.nextPipeID = st.nextPipeID
 	c.files = copyFiles(st.files)
+	c.pipes = copyPipes(st.pipes)
 	c.wfiles = copyWfiles(st.wfiles)
-	c.dirs = copyDirs(st.dirs)
-	// Rewind the pinned getrandom stream so a reused instance re-issues the same
-	// nonces; leave it alone when nothing was pinned (host entropy has no state).
+	c.deleted = copyBoolMap(st.deleted)
+	c.dirs = copyBoolMap(st.dirs)
 	switch {
 	case st.rng != nil && c.rng != nil:
+		_ = c.rng.UnmarshalBinary(st.rng)
+	case st.rng != nil && c.rng == nil:
+		var seed [32]byte
+		c.rng = rand.NewChaCha8(seed)
 		_ = c.rng.UnmarshalBinary(st.rng)
 	case st.rng == nil:
 		c.rng = nil
@@ -255,6 +326,17 @@ func copyFiles(in map[int32]*openFile) map[int32]*openFile {
 	return out
 }
 
+func copyPipes(in map[int][]byte) map[int][]byte {
+	if in == nil {
+		return nil
+	}
+	out := make(map[int][]byte, len(in))
+	for k, v := range in {
+		out[k] = append([]byte(nil), v...)
+	}
+	return out
+}
+
 func copyWfiles(in map[string][]byte) map[string][]byte {
 	if in == nil {
 		return nil
@@ -266,7 +348,7 @@ func copyWfiles(in map[string][]byte) map[string][]byte {
 	return out
 }
 
-func copyDirs(in map[string]bool) map[string]bool {
+func copyBoolMap(in map[string]bool) map[string]bool {
 	if in == nil {
 		return nil
 	}
@@ -281,25 +363,61 @@ func copyDirs(in map[string]bool) map[string]bool {
 // (negative = -errno).
 type Handler func(c *Context, args [6]uint64) int64
 
-// table maps syscall number -> handler. Unimplemented numbers fall through to
-// a logged ENOSYS, which is how you discover the next syscall to implement when
-// bringing a new .so up.
+// table maps syscall number -> handler.
 var table = map[uint64]Handler{
-	SYS_getpid:          func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
-	SYS_getppid:         func(c *Context, _ [6]uint64) int64 { return 1 },
-	SYS_gettid:          func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
+	SYS_getpid:  func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
+	SYS_getppid: func(c *Context, _ [6]uint64) int64 { return 1 },
+	SYS_gettid: func(c *Context, _ [6]uint64) int64 {
+		if c.Tid != 0 {
+			return int64(c.Tid)
+		}
+		return int64(c.Pid)
+	},
+	SYS_getpgid:         func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
+	SYS_getsid:          func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
 	SYS_getuid:          func(c *Context, _ [6]uint64) int64 { return 10000 },
 	SYS_geteuid:         func(c *Context, _ [6]uint64) int64 { return 10000 },
+	SYS_getgid:          func(c *Context, _ [6]uint64) int64 { return 10000 },
+	SYS_getegid:         func(c *Context, _ [6]uint64) int64 { return 10000 },
+	SYS_getresuid:       sysGetresugid,
+	SYS_getresgid:       sysGetresugid,
 	SYS_sched_yield:     func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_set_tid_address: func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
 	SYS_set_robust_list: func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_rt_sigaction:    func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_rt_sigprocmask:  func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_rt_sigtimedwait: func(c *Context, _ [6]uint64) int64 { return -EAGAIN },
 	SYS_prctl:           func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_madvise:         func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_fsync:           func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_fdatasync:       func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_nanosleep:       func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_clock_nanosleep: func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_ptrace:          func(c *Context, _ [6]uint64) int64 { return -EPERM },
+	SYS_kill:            func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_tkill:           func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_tgkill:          func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_ppoll:           func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_pselect6:        func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_epoll_create1:   sysEpollCreate,
+	SYS_epoll_ctl:       func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_epoll_pwait:     func(c *Context, _ [6]uint64) int64 { return 0 },
+
+	// Offline sandbox: deny socket creation with -EACCES (like an Android app
+	// without android.permission.INTERNET) rather than -ENOSYS, which anti-tamper
+	// checks treat as a giveaway of a fake kernel.
+	SYS_socket:      func(c *Context, _ [6]uint64) int64 { return -EACCES },
+	SYS_bind:        func(c *Context, _ [6]uint64) int64 { return -EBADF },
+	SYS_connect:     func(c *Context, _ [6]uint64) int64 { return -EBADF },
+	SYS_getsockname: func(c *Context, _ [6]uint64) int64 { return -EBADF },
+	SYS_sendto:      func(c *Context, _ [6]uint64) int64 { return -EBADF },
+	SYS_recvfrom:    func(c *Context, _ [6]uint64) int64 { return -EBADF },
+	SYS_setsockopt:  func(c *Context, _ [6]uint64) int64 { return -EBADF },
+	SYS_getsockopt:  func(c *Context, _ [6]uint64) int64 { return -EBADF },
 
 	SYS_mmap:     sysMmap,
 	SYS_munmap:   sysMunmap,
+	SYS_mremap:   sysMremap,
 	SYS_mprotect: sysMprotect,
 
 	SYS_exit:       sysExit,
@@ -308,19 +426,36 @@ var table = map[uint64]Handler{
 	SYS_brk:               sysBrk,
 	SYS_openat:            sysOpenat,
 	SYS_close:             sysClose,
+	SYS_dup:               sysDup,
+	SYS_dup3:              sysDup3,
+	SYS_fcntl:             sysFcntl,
+	SYS_pipe2:             sysPipe2,
+	SYS_eventfd2:          sysEventfd2,
 	SYS_read:              sysRead,
 	SYS_write:             sysWrite,
+	SYS_readv:             sysReadv,
 	SYS_writev:            sysWritev,
+	SYS_pread64:           sysPread64,
+	SYS_pwrite64:          sysPwrite64,
+	SYS_ftruncate:         sysFtruncate,
+	SYS_unlinkat:          sysUnlinkat,
+	SYS_renameat:          sysRenameat,
+	SYS_renameat2:         sysRenameat,
 	SYS_readlinkat:        sysReadlinkat,
 	SYS_newfstatat:        sysNewfstatat,
 	SYS_fstat:             sysFstat,
+	SYS_statfs:            sysStatfs,
+	SYS_fstatfs:           sysStatfs,
 	SYS_faccessat:         sysFaccessat,
 	SYS_mkdirat:           sysMkdirat,
 	SYS_lseek:             sysLseek,
 	SYS_getcwd:            sysGetcwd,
 	SYS_getdents64:        sysGetdents64,
 	SYS_clock_gettime:     sysClockGettime,
+	SYS_clock_getres:      sysClockGetres,
 	SYS_gettimeofday:      sysGettimeofday,
+	SYS_times:             sysTimes,
+	SYS_getrusage:         sysGetrusage,
 	SYS_uname:             sysUname,
 	SYS_sysinfo:           sysSysinfo,
 	SYS_getrandom:         sysGetrandom,
@@ -333,35 +468,58 @@ var table = map[uint64]Handler{
 
 // Names is the reverse map for tracing.
 var Names = map[uint64]string{
-	SYS_getcwd: "getcwd", SYS_ioctl: "ioctl", SYS_faccessat: "faccessat",
-	SYS_openat: "openat", SYS_close: "close", SYS_getdents64: "getdents64",
-	SYS_lseek: "lseek", SYS_read: "read", SYS_write: "write", SYS_writev: "writev",
-	SYS_pread64: "pread64", SYS_ppoll: "ppoll", SYS_readlinkat: "readlinkat",
-	SYS_newfstatat: "newfstatat", SYS_fstat: "fstat", SYS_exit: "exit",
-	SYS_exit_group: "exit_group", SYS_set_tid_address: "set_tid_address",
-	SYS_futex: "futex", SYS_set_robust_list: "set_robust_list",
-	SYS_clock_gettime: "clock_gettime", SYS_uname: "uname", SYS_getpid: "getpid",
+	SYS_getcwd: "getcwd", SYS_eventfd2: "eventfd2", SYS_epoll_create1: "epoll_create1",
+	SYS_epoll_ctl: "epoll_ctl", SYS_epoll_pwait: "epoll_pwait", SYS_dup: "dup",
+	SYS_dup3: "dup3", SYS_fcntl: "fcntl", SYS_ioctl: "ioctl", SYS_mkdirat: "mkdirat",
+	SYS_unlinkat: "unlinkat", SYS_renameat: "renameat", SYS_statfs: "statfs",
+	SYS_fstatfs: "fstatfs", SYS_ftruncate: "ftruncate", SYS_faccessat: "faccessat",
+	SYS_openat: "openat", SYS_close: "close", SYS_pipe2: "pipe2",
+	SYS_getdents64: "getdents64", SYS_lseek: "lseek", SYS_read: "read",
+	SYS_write: "write", SYS_readv: "readv", SYS_writev: "writev",
+	SYS_pread64: "pread64", SYS_pwrite64: "pwrite64", SYS_pselect6: "pselect6",
+	SYS_ppoll: "ppoll", SYS_readlinkat: "readlinkat", SYS_newfstatat: "newfstatat",
+	SYS_fstat: "fstat", SYS_fsync: "fsync", SYS_fdatasync: "fdatasync",
+	SYS_exit: "exit", SYS_exit_group: "exit_group", SYS_set_tid_address: "set_tid_address",
+	SYS_futex: "futex", SYS_set_robust_list: "set_robust_list", SYS_nanosleep: "nanosleep",
+	SYS_clock_gettime: "clock_gettime", SYS_clock_getres: "clock_getres",
+	SYS_clock_nanosleep: "clock_nanosleep", SYS_ptrace: "ptrace",
+	SYS_sched_getaffinity: "sched_getaffinity", SYS_sched_yield: "sched_yield",
+	SYS_kill: "kill", SYS_tkill: "tkill", SYS_tgkill: "tgkill",
+	SYS_rt_sigaction: "rt_sigaction", SYS_rt_sigprocmask: "rt_sigprocmask",
+	SYS_rt_sigtimedwait: "rt_sigtimedwait", SYS_getresuid: "getresuid",
+	SYS_getresgid: "getresgid", SYS_times: "times", SYS_getpgid: "getpgid",
+	SYS_getsid: "getsid", SYS_uname: "uname", SYS_getrusage: "getrusage",
+	SYS_prctl: "prctl", SYS_gettimeofday: "gettimeofday", SYS_getpid: "getpid",
 	SYS_getppid: "getppid", SYS_getuid: "getuid", SYS_geteuid: "geteuid",
-	SYS_gettid: "gettid", SYS_sysinfo: "sysinfo", SYS_brk: "brk",
-	SYS_munmap: "munmap", SYS_mremap: "mremap", SYS_mmap: "mmap",
-	SYS_mprotect: "mprotect", SYS_madvise: "madvise", SYS_prctl: "prctl",
-	SYS_prlimit64: "prlimit64", SYS_getrandom: "getrandom", SYS_statx: "statx",
-	SYS_socket: "socket", SYS_connect: "connect", SYS_rt_sigaction: "rt_sigaction",
-	SYS_rt_sigprocmask: "rt_sigprocmask", SYS_sched_yield: "sched_yield",
-	SYS_sched_getaffinity: "sched_getaffinity",
+	SYS_getgid: "getgid", SYS_getegid: "getegid", SYS_gettid: "gettid",
+	SYS_sysinfo: "sysinfo", SYS_socket: "socket", SYS_bind: "bind",
+	SYS_connect: "connect", SYS_getsockname: "getsockname", SYS_sendto: "sendto",
+	SYS_recvfrom: "recvfrom", SYS_setsockopt: "setsockopt", SYS_getsockopt: "getsockopt",
+	SYS_brk: "brk", SYS_munmap: "munmap", SYS_mremap: "mremap", SYS_clone: "clone",
+	SYS_mmap: "mmap", SYS_mprotect: "mprotect", SYS_madvise: "madvise",
+	SYS_prlimit64: "prlimit64", SYS_renameat2: "renameat2",
+	SYS_getrandom: "getrandom", SYS_statx: "statx",
 }
 
 // Dispatch reads the syscall number + args from the backend, runs the handler,
-// and writes the result to x0. Register it via Backend.HookInterrupt.
+// and writes the result to x0.
 func (c *Context) Dispatch() {
 	num, _ := c.B.RegRead(emu.RegX8)
 	var args [6]uint64
 	for i, r := range []emu.Reg{emu.RegX0, emu.RegX1, emu.RegX2, emu.RegX3, emu.RegX4, emu.RegX5} {
 		args[i], _ = c.B.RegRead(r)
 	}
+	var straceArgs string
+	if c.Strace != nil {
+		straceArgs = c.formatStraceArgs(num, args)
+	}
 	h, ok := table[num]
 	var ret int64
 	if !ok || h == nil {
+		if c.unimpl == nil {
+			c.unimpl = map[uint64]int{}
+		}
+		c.unimpl[num]++
 		if c.Verbose {
 			fmt.Printf("[syscall] UNIMPLEMENTED #%d (%s) args=%v\n", num, Names[num], args)
 		}
@@ -369,62 +527,245 @@ func (c *Context) Dispatch() {
 	} else {
 		ret = h(c, args)
 	}
-	c.B.RegWrite(emu.RegX0, uint64(ret))
+	if c.Strace != nil {
+		name := Names[num]
+		if name == "" {
+			name = fmt.Sprintf("sys_%d", num)
+		}
+		fmt.Fprintf(c.Strace, "[strace] %s(%s) = %s\n", name, straceArgs, formatStraceRet(num, ret))
+	}
+	_ = c.B.RegWrite(emu.RegX0, uint64(ret))
 }
 
-const mapFixed = 0x10
+var errnoNames = map[int64]string{
+	EPERM: "EPERM", ENOENT: "ENOENT", EBADF: "EBADF", EAGAIN: "EAGAIN",
+	ENOMEM: "ENOMEM", EACCES: "EACCES", EFAULT: "EFAULT", EEXIST: "EEXIST",
+	ENOTDIR: "ENOTDIR", EISDIR: "EISDIR", EINVAL: "EINVAL", ESPIPE: "ESPIPE",
+	EPIPE: "EPIPE", ERANGE: "ERANGE", ENOSYS: "ENOSYS",
+}
+
+func (c *Context) formatStraceArgs(num uint64, a [6]uint64) string {
+	switch num {
+	case SYS_openat, SYS_faccessat, SYS_newfstatat, SYS_readlinkat, SYS_unlinkat, SYS_mkdirat, SYS_statx:
+		p := c.readCStr(a[1])
+		return fmt.Sprintf("dirfd=%d, %q, 0x%x", int32(a[0]), p, a[2])
+	case SYS_statfs:
+		p := c.readCStr(a[0])
+		return fmt.Sprintf("%q, 0x%x", p, a[1])
+	case SYS_read, SYS_write, SYS_pread64, SYS_pwrite64:
+		return fmt.Sprintf("fd=%d, buf=0x%x, len=%d", int32(a[0]), a[1], a[2])
+	case SYS_close, SYS_fstat, SYS_fsync, SYS_fdatasync, SYS_dup:
+		return fmt.Sprintf("fd=%d", int32(a[0]))
+	case SYS_lseek:
+		return fmt.Sprintf("fd=%d, off=%d, whence=%d", int32(a[0]), int64(a[1]), a[2])
+	case SYS_mmap:
+		return fmt.Sprintf("0x%x, len=0x%x, prot=0x%x, flags=0x%x, fd=%d, off=0x%x",
+			a[0], a[1], a[2], a[3], int32(a[4]), a[5])
+	case SYS_munmap, SYS_mprotect:
+		return fmt.Sprintf("0x%x, len=0x%x, 0x%x", a[0], a[1], a[2])
+	case SYS_brk:
+		return fmt.Sprintf("0x%x", a[0])
+	case SYS_getrandom:
+		return fmt.Sprintf("buf=0x%x, len=%d, flags=0x%x", a[0], a[1], a[2])
+	case SYS_getpid, SYS_gettid, SYS_getppid, SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid:
+		return ""
+	default:
+		return fmt.Sprintf("0x%x, 0x%x, 0x%x", a[0], a[1], a[2])
+	}
+}
+
+func formatStraceRet(num uint64, ret int64) string {
+	if ret < 0 && ret >= -4095 {
+		if en := errnoNames[-ret]; en != "" {
+			return fmt.Sprintf("%d (-%s)", ret, en)
+		}
+		return fmt.Sprintf("%d", ret)
+	}
+	if num == SYS_mmap || num == SYS_mremap || num == SYS_brk {
+		return fmt.Sprintf("0x%x", uint64(ret))
+	}
+	return fmt.Sprintf("%d", ret)
+}
+
+const (
+	mapFixed = 0x10
+	mapAnon  = 0x20
+)
 
 func sysMmap(c *Context, a [6]uint64) int64 {
 	// addr, length, prot, flags, fd, offset
-	hint := a[0]
-	length := pageUp(a[1])
-	prot := int(a[2])
+	hint, rawLen := a[0], a[1]
+	if rawLen == 0 {
+		return -EINVAL
+	}
+	length := pageUp(rawLen)
+	prot := int(a[2]) & emu.ProtAll
 	flags := a[3]
+	fd := int32(a[4])
+	offset := a[5]
+
+	var backing []byte
+	if flags&mapAnon == 0 {
+		f := c.fdTable()[fd]
+		if f == nil {
+			return -EBADF
+		}
+		data := c.fileData(f)
+		if offset < uint64(len(data)) {
+			end := offset + rawLen
+			if end > uint64(len(data)) {
+				end = uint64(len(data))
+			}
+			backing = data[offset:end]
+		}
+	}
+
 	var addr uint64
 	if flags&mapFixed != 0 && hint != 0 {
 		addr = hint &^ 0xfff
-		c.Mem.Munmap(addr, length) // drop any prior mapping under MAP_FIXED
-		_ = c.Mem.Map(addr, length, prot, "mmap-fixed")
-		c.B.MemUnmap(addr, length)
-	} else {
+		if c.Mem != nil {
+			c.Mem.Munmap(addr, length)
+			_ = c.Mem.Map(addr, length, prot, "mmap-fixed")
+		}
+		_ = c.B.MemUnmap(addr, length)
+	} else if c.Mem != nil {
 		addr = c.Mem.Mmap(length, prot, "mmap")
+	} else {
+		addr = 0x40000000
 	}
 	if err := c.B.MemMap(addr, length, prot|emu.ProtRead); err != nil {
-		return -ENOSYS
+		return -ENOMEM
+	}
+	if len(backing) > 0 {
+		_ = c.B.MemWrite(addr, backing)
+	}
+	if prot&emu.ProtRead == 0 {
+		_ = c.B.MemProtect(addr, length, prot)
 	}
 	return int64(addr)
 }
 
-// sysWrite/sysWritev capture the .so's own log output (it logs to fd 1/2 and
-// to logd before bailing) — invaluable for seeing why it exits.
+func sysMremap(c *Context, a [6]uint64) int64 {
+	oldAddr := a[0] &^ 0xfff
+	oldLen := pageUp(a[1])
+	newLen := pageUp(a[2])
+	flags := a[3]
+	if oldLen == 0 || newLen == 0 {
+		return -EINVAL
+	}
+	if newLen <= oldLen {
+		if newLen < oldLen {
+			if c.Mem != nil {
+				c.Mem.Munmap(oldAddr+newLen, oldLen-newLen)
+			}
+			_ = c.B.MemUnmap(oldAddr+newLen, oldLen-newLen)
+		}
+		return int64(oldAddr)
+	}
+	const mremapMayMove = 1
+	if flags&mremapMayMove == 0 {
+		return -ENOMEM
+	}
+	prot := emu.ProtRead | emu.ProtWrite
+	if c.Mem != nil {
+		if r, ok := c.Mem.Find(oldAddr); ok {
+			prot = r.Prot
+		}
+	}
+	oldData, err := c.B.MemRead(oldAddr, oldLen)
+	if err != nil {
+		return -EFAULT
+	}
+	var newAddr uint64
+	if c.Mem != nil {
+		newAddr = c.Mem.Mmap(newLen, prot, "mremap")
+	} else {
+		newAddr = oldAddr + oldLen + 0x10000
+	}
+	if err := c.B.MemMap(newAddr, newLen, prot); err != nil {
+		return -ENOMEM
+	}
+	_ = c.B.MemWrite(newAddr, oldData)
+	if c.Mem != nil {
+		c.Mem.Munmap(oldAddr, oldLen)
+	}
+	_ = c.B.MemUnmap(oldAddr, oldLen)
+	return int64(newAddr)
+}
+
+func (c *Context) writeOverlay(f *openFile, off int64, d []byte, updatePos bool) int64 {
+	w := c.wstore()
+	cur := w[f.path]
+	end := off + int64(len(d))
+	if int64(len(cur)) < end {
+		nb := make([]byte, end)
+		copy(nb, cur)
+		cur = nb
+	}
+	copy(cur[off:end], d)
+	w[f.path] = cur
+	if c.deleted != nil {
+		delete(c.deleted, f.path)
+	}
+	if updatePos {
+		f.pos = end
+	}
+	return int64(len(d))
+}
+
 func sysWrite(c *Context, a [6]uint64) int64 {
 	fd, buf, n := a[0], a[1], a[2]
-	// writable file fd -> store into the overlay
-	if f := c.fdTable()[int32(fd)]; f != nil && f.writable {
-		d, err := c.B.MemRead(buf, n)
-		if err != nil {
-			return -EBADF
-		}
-		w := c.wstore()
-		cur := w[f.path]
-		end := f.pos + int64(len(d))
-		if int64(len(cur)) < end {
-			nb := make([]byte, end)
-			copy(nb, cur)
-			cur = nb
-		}
-		copy(cur[f.pos:end], d)
-		w[f.path] = cur
-		f.pos = end
-		return int64(len(d))
+	if n > maxRWLen {
+		n = maxRWLen
 	}
-	// stdin/stdout/stderr are always valid and are never in the table; anything
-	// else must have been opened. Accepting every fd let a guest write to a
-	// closed or never-opened descriptor and be told it succeeded.
-	if sfd := int32(fd); sfd < 0 || sfd > 2 {
+	sfd := int32(fd)
+	if f := c.fdTable()[sfd]; f != nil {
+		switch f.kind {
+		case fkNull:
+			return int64(n)
+		case fkEvent:
+			if n < 8 {
+				return -EINVAL
+			}
+			d, err := c.B.MemRead(buf, 8)
+			if err != nil {
+				return -EFAULT
+			}
+			f.eventVal += binary.LittleEndian.Uint64(d)
+			return 8
+		case fkPipeW:
+			if n == 0 {
+				return 0
+			}
+			d, err := c.B.MemRead(buf, min(n, 1<<20))
+			if err != nil {
+				return -EFAULT
+			}
+			if c.pipes == nil {
+				c.pipes = map[int][]byte{}
+			}
+			c.pipes[f.pipeID] = append(c.pipes[f.pipeID], d...)
+			return int64(len(d))
+		}
+		if f.writable {
+			if n == 0 {
+				return 0
+			}
+			d, err := c.B.MemRead(buf, n)
+			if err != nil {
+				return -EFAULT
+			}
+			off := f.pos
+			if f.flags&oAPPEND != 0 {
+				off = int64(len(c.wstore()[f.path]))
+			}
+			return c.writeOverlay(f, off, d, true)
+		}
 		return -EBADF
 	}
-	// stdout/stderr -> surface it only when tracing
+	if sfd < 0 || sfd > 2 {
+		return -EBADF
+	}
 	if c.Verbose && n > 0 && n < 0x10000 {
 		if d, err := c.B.MemRead(buf, n); err == nil {
 			fmt.Printf("[write fd=%d] %s\n", fd, string(d))
@@ -433,56 +774,176 @@ func sysWrite(c *Context, a [6]uint64) int64 {
 	return int64(n)
 }
 
+func sysPwrite64(c *Context, a [6]uint64) int64 {
+	fd, buf, n, off := int32(a[0]), a[1], a[2], int64(a[3])
+	if off < 0 {
+		return -EINVAL
+	}
+	f := c.fdTable()[fd]
+	if f == nil || !f.writable {
+		return -EBADF
+	}
+	if n == 0 {
+		return 0
+	}
+	if n > maxRWLen {
+		n = maxRWLen
+	}
+	d, err := c.B.MemRead(buf, n)
+	if err != nil {
+		return -EFAULT
+	}
+	return c.writeOverlay(f, off, d, false)
+}
+
 func sysWritev(c *Context, a [6]uint64) int64 {
-	fd, iov, cnt := a[0], a[1], a[2]
-	wf := c.fdTable()[int32(fd)]
+	fd, iov, cnt := int32(a[0]), a[1], a[2]
+	wf := c.fdTable()[fd]
+	if wf == nil && (fd < 0 || fd > 2) {
+		return -EBADF
+	}
 	total := int64(0)
-	for i := uint64(0); i < cnt && i < 64; i++ {
+	for i := uint64(0); i < cnt && i < 1024; i++ {
 		ent, err := c.B.MemRead(iov+i*16, 16)
 		if err != nil {
+			if total == 0 {
+				return -EFAULT
+			}
 			break
 		}
 		base := binary.LittleEndian.Uint64(ent[0:])
 		ln := binary.LittleEndian.Uint64(ent[8:])
-		if ln == 0 || ln >= 0x10000 {
+		if ln == 0 {
 			continue
+		}
+		if ln > 1<<20 {
+			ln = 1 << 20
 		}
 		d, err := c.B.MemRead(base, ln)
 		if err != nil {
-			continue
+			if total == 0 {
+				return -EFAULT
+			}
+			break
 		}
-		if wf != nil && wf.writable { // append to the writable file overlay
-			w := c.wstore()
-			w[wf.path] = append(w[wf.path], d...)
-			wf.pos += int64(len(d))
+		if wf != nil {
+			switch {
+			case wf.kind == fkNull:
+			case wf.kind == fkPipeW:
+				if c.pipes == nil {
+					c.pipes = map[int][]byte{}
+				}
+				c.pipes[wf.pipeID] = append(c.pipes[wf.pipeID], d...)
+			case wf.writable:
+				off := wf.pos
+				if wf.flags&oAPPEND != 0 {
+					off = int64(len(c.wstore()[wf.path]))
+				}
+				c.writeOverlay(wf, off, d, true)
+			default:
+				return -EBADF
+			}
 		} else if c.Verbose {
 			fmt.Printf("[writev fd=%d] %s\n", fd, string(d))
 		}
-		total += int64(ln)
+		total += int64(len(d))
 	}
 	return total
 }
 
-// readCStr reads a NUL-terminated guest string (for path args).
-func (c *Context) readCStr(addr uint64) string {
-	var out []byte
-	for i := 0; i < 4096; i++ {
-		b, err := c.B.MemRead(addr+uint64(len(out)), 1)
-		if err != nil || b[0] == 0 {
+func sysReadv(c *Context, a [6]uint64) int64 {
+	fd, iov, cnt := a[0], a[1], a[2]
+	total := int64(0)
+	for i := uint64(0); i < cnt && i < 1024; i++ {
+		ent, err := c.B.MemRead(iov+i*16, 16)
+		if err != nil {
+			if total == 0 {
+				return -EFAULT
+			}
 			break
 		}
-		out = append(out, b[0])
+		base := binary.LittleEndian.Uint64(ent[0:])
+		ln := binary.LittleEndian.Uint64(ent[8:])
+		if ln == 0 {
+			continue
+		}
+		n := sysRead(c, [6]uint64{fd, base, ln})
+		if n < 0 {
+			if total == 0 {
+				return n
+			}
+			break
+		}
+		total += n
+		if uint64(n) < ln {
+			break
+		}
+	}
+	return total
+}
+
+// readCStr reads a NUL-terminated guest path in 64-byte chunks so Windows
+// Unicorn doesn't pay one thread-marshal round-trip per character.
+func (c *Context) readCStr(addr uint64) string {
+	if addr == 0 {
+		return ""
+	}
+	var out []byte
+	for len(out) < 4096 {
+		cur := addr + uint64(len(out))
+		// Stay within the current page so we never fault reading past a page boundary.
+		remPage := 0x1000 - (cur & 0xfff)
+		chunk := min(uint64(64), remPage)
+		b, err := c.B.MemRead(cur, chunk)
+		if err != nil {
+			// Fallback byte-by-byte in case a mock backend behaves differently.
+			b1, err1 := c.B.MemRead(cur, 1)
+			if err1 != nil || len(b1) == 0 || b1[0] == 0 {
+				break
+			}
+			out = append(out, b1[0])
+			continue
+		}
+		for _, ch := range b {
+			if ch == 0 {
+				return string(out)
+			}
+			out = append(out, ch)
+		}
 	}
 	return string(out)
 }
 
+func (c *Context) resolveAt(dirfd uint64, addr uint64) string {
+	raw := c.readCStr(addr)
+	if raw == "" {
+		if df := c.fdTable()[int32(dirfd)]; df != nil {
+			return df.path
+		}
+		return ""
+	}
+	if strings.HasPrefix(raw, "/") {
+		return path.Clean(raw)
+	}
+	dfd := int32(dirfd)
+	if dfd == atFDCWD {
+		return path.Clean("/" + raw)
+	}
+	if df := c.fdTable()[dfd]; df != nil && df.path != "" {
+		return path.Clean(df.path + "/" + raw)
+	}
+	return path.Clean("/" + raw)
+}
+
 // open flags (asm-generic).
 const (
-	oWRONLY = 0x1
-	oRDWR   = 0x2
-	oCREAT  = 0x40
-	oTRUNC  = 0x200
-	oAPPEND = 0x400
+	oWRONLY    = 0x1
+	oRDWR      = 0x2
+	oCREAT     = 0x40
+	oTRUNC     = 0x200
+	oAPPEND    = 0x400
+	oDIRECTORY = 0x10000 // AArch64 O_DIRECTORY is 040000 (0x4000) in asm/fcntl.h!
+	oDIR_ARM64 = 0x4000
 )
 
 func (c *Context) wstore() map[string][]byte {
@@ -492,44 +953,102 @@ func (c *Context) wstore() map[string][]byte {
 	return c.wfiles
 }
 
-func sysOpenat(c *Context, a [6]uint64) int64 {
-	path := c.readCStr(a[1])
-	flags := a[2]
-	t := c.fdTable()
-	fd := c.nextFd
+func (c *Context) isDir(p string) bool {
+	if c.dirs[p] {
+		return true
+	}
+	if c.VFS != nil && c.VFS.IsDir(p) {
+		return true
+	}
+	prefix := p
+	if prefix != "/" {
+		prefix += "/"
+	}
+	for k := range c.wfiles {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
-	if flags&(oWRONLY|oRDWR|oCREAT) != 0 { // writable
-		w := c.wstore()
-		if _, ok := w[path]; !ok || flags&oTRUNC != 0 {
-			w[path] = nil
+func sysOpenat(c *Context, a [6]uint64) int64 {
+	p := c.resolveAt(a[0], a[1])
+	flags := uint32(a[2])
+
+	switch p {
+	case "/dev/null":
+		return int64(c.allocFd(&openFile{path: p, flags: flags, kind: fkNull}))
+	case "/dev/zero":
+		return int64(c.allocFd(&openFile{path: p, flags: flags, kind: fkZero}))
+	case "/dev/urandom", "/dev/random":
+		return int64(c.allocFd(&openFile{path: p, flags: flags, kind: fkRandom}))
+	}
+
+	if c.isDir(p) {
+		if flags&(oWRONLY|oRDWR) != 0 {
+			return -EISDIR
 		}
-		of := &openFile{path: path, writable: true}
-		if flags&oAPPEND != 0 {
-			of.pos = int64(len(w[path]))
-		}
-		c.nextFd++
-		t[fd] = of
+		fd := c.allocFd(&openFile{path: p, flags: flags, kind: fkDir})
 		if c.Verbose {
-			fmt.Printf("[openat:w] %q -> fd=%d\n", path, fd)
+			fmt.Printf("[openat:dir] %q -> fd=%d\n", p, fd)
+		}
+		return int64(fd)
+	}
+	if flags&(oDIRECTORY|oDIR_ARM64) != 0 {
+		return -ENOTDIR
+	}
+
+	if flags&(oWRONLY|oRDWR|oCREAT) != 0 {
+		w := c.wstore()
+		if _, ok := w[p]; !ok {
+			// Seed from VFS if modifying an existing read-only file without O_TRUNC.
+			if flags&oTRUNC == 0 && !c.deleted[p] && c.VFS != nil {
+				if orig, err := c.VFS.Read(p); err == nil {
+					w[p] = append([]byte(nil), orig...)
+				} else {
+					w[p] = nil
+				}
+			} else {
+				w[p] = nil
+			}
+		} else if flags&oTRUNC != 0 {
+			w[p] = nil
+		}
+		if c.deleted != nil {
+			delete(c.deleted, p)
+		}
+		of := &openFile{path: p, flags: flags, writable: true}
+		if flags&oAPPEND != 0 {
+			of.pos = int64(len(w[p]))
+		}
+		fd := c.allocFd(of)
+		if c.Verbose {
+			fmt.Printf("[openat:w] %q -> fd=%d\n", p, fd)
 		}
 		return int64(fd)
 	}
 
-	data, err := c.VFS.Read(path)
-	if err != nil {
-		if w, ok := c.wstore()[path]; ok { // previously written file
-			data = w
-		} else {
-			if c.Verbose {
-				fmt.Printf("[openat] %q -> ENOENT\n", path)
-			}
-			return -ENOENT
+	if w, ok := c.wstore()[p]; ok {
+		fd := c.allocFd(&openFile{path: p, flags: flags, writable: true})
+		if c.Verbose {
+			fmt.Printf("[openat] %q -> fd=%d (%d bytes, overlay)\n", p, fd, len(w))
 		}
+		return int64(fd)
 	}
-	c.nextFd++
-	t[fd] = &openFile{path: path, data: data}
+	if c.deleted[p] || c.VFS == nil {
+		return -ENOENT
+	}
+	data, err := c.VFS.Read(p)
+	if err != nil {
+		if c.Verbose {
+			fmt.Printf("[openat] %q -> ENOENT\n", p)
+		}
+		return -ENOENT
+	}
+	fd := c.allocFd(&openFile{path: p, flags: flags, data: data})
 	if c.Verbose {
-		fmt.Printf("[openat] %q -> fd=%d (%d bytes)\n", path, fd, len(data))
+		fmt.Printf("[openat] %q -> fd=%d (%d bytes)\n", p, fd, len(data))
 	}
 	return int64(fd)
 }
@@ -541,36 +1060,117 @@ func (c *Context) fileData(f *openFile) []byte {
 	return f.data
 }
 
-func sysRead(c *Context, a [6]uint64) int64 {
-	f := c.fdTable()[int32(a[0])]
-	if f == nil {
-		return -EBADF
+func (c *Context) readFromFile(f *openFile, dst, rawLen uint64, pos int64, updatePos bool) int64 {
+	if rawLen > maxRWLen {
+		rawLen = maxRWLen
+	}
+	switch f.kind {
+	case fkNull:
+		return 0
+	case fkDir:
+		return -EISDIR
+	case fkRandom:
+		return sysGetrandom(c, [6]uint64{dst, rawLen})
+	case fkZero:
+		zeros := make([]byte, min(rawLen, 4096))
+		var done uint64
+		for done < rawLen {
+			b := zeros
+			if rem := rawLen - done; rem < uint64(len(b)) {
+				b = b[:rem]
+			}
+			if err := c.B.MemWrite(dst+done, b); err != nil {
+				if done == 0 {
+					return -EFAULT
+				}
+				break
+			}
+			done += uint64(len(b))
+		}
+		return int64(done)
+	case fkEvent:
+		if rawLen < 8 {
+			return -EINVAL
+		}
+		if f.eventVal == 0 {
+			return -EAGAIN
+		}
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], f.eventVal)
+		if err := c.B.MemWrite(dst, b[:]); err != nil {
+			return -EFAULT
+		}
+		f.eventVal = 0
+		return 8
+	case fkPipeR:
+		buf := c.pipes[f.pipeID]
+		if len(buf) == 0 {
+			// Check if any write end still exists.
+			hasWriter := false
+			for _, of := range c.fdTable() {
+				if of.kind == fkPipeW && of.pipeID == f.pipeID {
+					hasWriter = true
+					break
+				}
+			}
+			if !hasWriter {
+				return 0 // EOF
+			}
+			return -EAGAIN
+		}
+		n := min(uint64(len(buf)), rawLen)
+		if err := c.B.MemWrite(dst, buf[:n]); err != nil {
+			return -EFAULT
+		}
+		c.pipes[f.pipeID] = buf[n:]
+		return int64(n)
+	}
+
+	if pos < 0 {
+		return -EINVAL
 	}
 	data := c.fileData(f)
-	n := int64(a[2])
-	if rem := int64(len(data)) - f.pos; n > rem {
+	n := int64(rawLen)
+	if rem := int64(len(data)) - pos; n > rem {
 		n = rem
 	}
 	if n <= 0 {
 		return 0
 	}
-	// Honour the write fault: reporting n bytes that never landed advances the
-	// guest's stream position over data it never received, and it then parses
-	// whatever was already in the buffer. Linux returns -EFAULT and does not
-	// move the offset.
-	if err := c.B.MemWrite(a[1], data[f.pos:f.pos+n]); err != nil {
+	if err := c.B.MemWrite(dst, data[pos:pos+n]); err != nil {
 		return -EFAULT
 	}
-	f.pos += n
+	if updatePos {
+		f.pos = pos + n
+	}
 	return n
+}
+
+func sysRead(c *Context, a [6]uint64) int64 {
+	f := c.fdTable()[int32(a[0])]
+	if f == nil {
+		return -EBADF
+	}
+	return c.readFromFile(f, a[1], a[2], f.pos, true)
+}
+
+func sysPread64(c *Context, a [6]uint64) int64 {
+	f := c.fdTable()[int32(a[0])]
+	if f == nil {
+		return -EBADF
+	}
+	off := int64(a[3])
+	if off < 0 {
+		return -EINVAL
+	}
+	if f.kind == fkPipeR || f.kind == fkPipeW {
+		return -ESPIPE
+	}
+	return c.readFromFile(f, a[1], a[2], off, false)
 }
 
 func sysClose(c *Context, a [6]uint64) int64 {
 	fd := int32(a[0])
-	// stdin/stdout/stderr are never in the table but are always valid to the
-	// guest; everything else must exist. Returning 0 for an unknown fd both
-	// masks guest use-after-close and fails the `close(-1) == -1 && errno ==
-	// EBADF` probe anti-emulation code uses.
 	if fd < 0 || fd > 2 {
 		if _, ok := c.fdTable()[fd]; !ok {
 			return -EBADF
@@ -580,14 +1180,187 @@ func sysClose(c *Context, a [6]uint64) int64 {
 	return 0
 }
 
+func cloneOpenFile(f *openFile) *openFile {
+	cp := *f
+	return &cp
+}
+
+func sysDup(c *Context, a [6]uint64) int64 {
+	oldfd := int32(a[0])
+	if oldfd >= 0 && oldfd <= 2 {
+		return int64(c.allocFd(&openFile{path: "/dev/null", kind: fkNull}))
+	}
+	f := c.fdTable()[oldfd]
+	if f == nil {
+		return -EBADF
+	}
+	return int64(c.allocFd(cloneOpenFile(f)))
+}
+
+func sysDup3(c *Context, a [6]uint64) int64 {
+	oldfd, newfd := int32(a[0]), int32(a[1])
+	if oldfd == newfd || newfd < 0 {
+		return -EINVAL
+	}
+	var src *openFile
+	if oldfd >= 0 && oldfd <= 2 {
+		src = &openFile{path: "/dev/null", kind: fkNull}
+	} else {
+		src = c.fdTable()[oldfd]
+		if src == nil {
+			return -EBADF
+		}
+	}
+	c.fdTable()[newfd] = cloneOpenFile(src)
+	return int64(newfd)
+}
+
+func sysFcntl(c *Context, a [6]uint64) int64 {
+	fd, cmd, arg := int32(a[0]), a[1], a[2]
+	f := c.fdTable()[fd]
+	if f == nil && (fd < 0 || fd > 2) {
+		return -EBADF
+	}
+	switch cmd {
+	case 0, 1030: // F_DUPFD, F_DUPFD_CLOEXEC
+		if f == nil {
+			f = &openFile{path: "/dev/null", kind: fkNull}
+		}
+		minFd := int32(arg)
+		if minFd < 3 {
+			minFd = 3
+		}
+		t := c.fdTable()
+		for cand := minFd; cand < minFd+4096; cand++ {
+			if _, busy := t[cand]; !busy {
+				t[cand] = cloneOpenFile(f)
+				return int64(cand)
+			}
+		}
+		return -EINVAL
+	case 1, 2: // F_GETFD, F_SETFD
+		return 0
+	case 3: // F_GETFL
+		if f != nil {
+			return int64(f.flags)
+		}
+		return oRDWR
+	case 4: // F_SETFL
+		if f != nil {
+			f.flags = uint32(arg)
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func sysPipe2(c *Context, a [6]uint64) int64 {
+	c.nextPipeID++
+	pid := c.nextPipeID
+	if c.pipes == nil {
+		c.pipes = map[int][]byte{}
+	}
+	rfd := c.allocFd(&openFile{path: "pipe:", kind: fkPipeR, pipeID: pid})
+	wfd := c.allocFd(&openFile{path: "pipe:", kind: fkPipeW, pipeID: pid})
+	var fds [8]byte
+	binary.LittleEndian.PutUint32(fds[0:], uint32(rfd))
+	binary.LittleEndian.PutUint32(fds[4:], uint32(wfd))
+	if err := c.B.MemWrite(a[0], fds[:]); err != nil {
+		delete(c.fdTable(), rfd)
+		delete(c.fdTable(), wfd)
+		return -EFAULT
+	}
+	return 0
+}
+
+func sysEventfd2(c *Context, a [6]uint64) int64 {
+	fd := c.allocFd(&openFile{path: "anon_inode:[eventfd]", kind: fkEvent, eventVal: a[0]})
+	return int64(fd)
+}
+
+func sysEpollCreate(c *Context, _ [6]uint64) int64 {
+	return int64(c.allocFd(&openFile{path: "anon_inode:[eventpoll]", kind: fkEpoll}))
+}
+
+func sysFtruncate(c *Context, a [6]uint64) int64 {
+	fd, length := int32(a[0]), int64(a[1])
+	if length < 0 || length > 64<<20 {
+		return -EINVAL
+	}
+	f := c.fdTable()[fd]
+	if f == nil || !f.writable {
+		return -EBADF
+	}
+	w := c.wstore()
+	cur := w[f.path]
+	if int64(len(cur)) >= length {
+		w[f.path] = cur[:length]
+	} else {
+		nb := make([]byte, length)
+		copy(nb, cur)
+		w[f.path] = nb
+	}
+	return 0
+}
+
+func sysUnlinkat(c *Context, a [6]uint64) int64 {
+	p := c.resolveAt(a[0], a[1])
+	if _, ok := c.wstore()[p]; ok {
+		delete(c.wfiles, p)
+		if c.deleted == nil {
+			c.deleted = map[string]bool{}
+		}
+		c.deleted[p] = true
+		return 0
+	}
+	if c.dirs[p] {
+		delete(c.dirs, p)
+		return 0
+	}
+	if c.VFS != nil && c.VFS.Exists(p) {
+		if c.deleted == nil {
+			c.deleted = map[string]bool{}
+		}
+		c.deleted[p] = true
+		return 0
+	}
+	return -ENOENT
+}
+
+func sysRenameat(c *Context, a [6]uint64) int64 {
+	oldP := c.resolveAt(a[0], a[1])
+	newP := c.resolveAt(a[2], a[3])
+	if data, ok := c.wstore()[oldP]; ok {
+		c.wfiles[newP] = data
+		delete(c.wfiles, oldP)
+		if c.deleted != nil {
+			delete(c.deleted, newP)
+		}
+		return 0
+	}
+	if c.VFS != nil && !c.deleted[oldP] {
+		if data, err := c.VFS.Read(oldP); err == nil {
+			c.wstore()[newP] = append([]byte(nil), data...)
+			if c.deleted == nil {
+				c.deleted = map[string]bool{}
+			}
+			c.deleted[oldP] = true
+			delete(c.deleted, newP)
+			return 0
+		}
+	}
+	return -ENOENT
+}
+
 func sysMkdirat(c *Context, a [6]uint64) int64 {
-	path := c.readCStr(a[1])
+	p := c.resolveAt(a[0], a[1])
 	if c.dirs == nil {
 		c.dirs = map[string]bool{}
 	}
-	c.dirs[path] = true
+	c.dirs[p] = true
 	if c.Verbose {
-		fmt.Printf("[mkdirat] %q -> 0\n", path)
+		fmt.Printf("[mkdirat] %q -> 0\n", p)
 	}
 	return 0
 }
@@ -597,35 +1370,66 @@ func sysLseek(c *Context, a [6]uint64) int64 {
 	if f == nil {
 		return -EBADF
 	}
+	if f.kind == fkPipeR || f.kind == fkPipeW {
+		return -ESPIPE
+	}
 	off, whence := int64(a[1]), a[2]
+	var next int64
 	switch whence {
 	case 0: // SEEK_SET
-		f.pos = off
+		next = off
 	case 1: // SEEK_CUR
-		f.pos += off
+		next = f.pos + off
 	case 2: // SEEK_END
-		f.pos = int64(len(c.fileData(f))) + off
+		next = int64(len(c.fileData(f))) + off
+	default:
+		return -EINVAL
 	}
+	if next < 0 {
+		return -EINVAL
+	}
+	f.pos = next
 	return f.pos
 }
 
-func sysFaccessat(c *Context, a [6]uint64) int64 {
-	path := c.readCStr(a[1])
-	if c.VFS.Exists(path) || c.dirs[path] {
-		return 0
+func (c *Context) pathExists(p string) (size int64, isDir bool, mode uint32, ok bool) {
+	switch p {
+	case "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random":
+		return 0, false, 0x21b6, true // S_IFCHR|0666
 	}
-	if _, ok := c.wstore()[path]; ok {
+	if c.isDir(p) {
+		return 4096, true, 0x41ed, true // S_IFDIR|0755
+	}
+	if w, okW := c.wstore()[p]; okW {
+		return int64(len(w)), false, 0x81a4, true
+	}
+	if c.deleted[p] {
+		return 0, false, 0, false
+	}
+	if c.VFS != nil {
+		if data, err := c.VFS.Read(p); err == nil {
+			return int64(len(data)), false, 0x81a4, true
+		}
+		if c.VFS.Exists(p) {
+			return 0, false, 0x81a4, true
+		}
+	}
+	return 0, false, 0, false
+}
+
+func sysFaccessat(c *Context, a [6]uint64) int64 {
+	p := c.resolveAt(a[0], a[1])
+	if _, _, _, ok := c.pathExists(p); ok {
 		return 0
 	}
 	return -ENOENT
 }
 
-// inoFor derives a stable, non-zero inode number from a guest path, so two
-// different files never look like the same file to `(st_dev, st_ino)` dedupe.
-func inoFor(path string) uint64 {
+// inoFor derives a stable, non-zero inode number from a guest path.
+func inoFor(p string) uint64 {
 	h := uint64(1469598103934665603) // FNV-1a offset basis
-	for i := 0; i < len(path); i++ {
-		h = (h ^ uint64(path[i])) * 1099511628211
+	for i := 0; i < len(p); i++ {
+		h = (h ^ uint64(p[i])) * 1099511628211
 	}
 	if h == 0 {
 		h = 1
@@ -634,70 +1438,115 @@ func inoFor(path string) uint64 {
 }
 
 // writeStat fills a Linux arm64 `struct stat` (128 bytes).
-func writeStat(c *Context, addr uint64, size int64, isDir bool, path string) {
+func writeStat(c *Context, addr uint64, size int64, isDir bool, p string) error {
 	mode := uint32(0x81a4) // S_IFREG|0644
 	if isDir {
 		mode = 0x41ed // S_IFDIR|0755
 	}
-	writeStatMode(c, addr, size, mode, inoFor(path))
+	return writeStatMode(c, addr, size, mode, inoFor(p))
 }
 
 // writeStatMode is writeStat with an explicit st_mode (character devices etc.).
-func writeStatMode(c *Context, addr uint64, size int64, mode uint32, ino uint64) {
+func writeStatMode(c *Context, addr uint64, size int64, mode uint32, ino uint64) error {
 	var st [128]byte
-	binary.LittleEndian.PutUint64(st[0:], 1)     // st_dev
-	binary.LittleEndian.PutUint64(st[8:], ino)   // st_ino
-	binary.LittleEndian.PutUint32(st[16:], mode) // st_mode
-	// st_nlink 0 marks a *deleted* inode, and guest code that checks it rejects
-	// every file we report.
+	binary.LittleEndian.PutUint64(st[0:], 1)                       // st_dev
+	binary.LittleEndian.PutUint64(st[8:], ino)                     // st_ino
+	binary.LittleEndian.PutUint32(st[16:], mode)                   // st_mode
 	binary.LittleEndian.PutUint32(st[20:], 1)                      // st_nlink
+	binary.LittleEndian.PutUint32(st[24:], 10000)                  // st_uid
+	binary.LittleEndian.PutUint32(st[28:], 10000)                  // st_gid
 	binary.LittleEndian.PutUint64(st[48:], uint64(size))           // st_size
 	binary.LittleEndian.PutUint32(st[56:], 0x1000)                 // st_blksize
 	binary.LittleEndian.PutUint64(st[64:], uint64((size+511)/512)) // st_blocks
-	c.B.MemWrite(addr, st[:])
+	return c.B.MemWrite(addr, st[:])
 }
 
 func sysFstat(c *Context, a [6]uint64) int64 {
 	fd := int32(a[0])
 	f := c.fdTable()[fd]
 	if f == nil {
-		// stdio is never in the table, but fstat on it always succeeds on a real
-		// kernel — bionic's stdio buffering path does `if (fstat(2,&st) < 0)`
-		// and gives up when it fails. Report a character device.
 		if fd >= 0 && fd <= 2 {
-			writeStatMode(c, a[1], 0, 0x2190, uint64(fd)+1) // S_IFCHR|0620
+			if err := writeStatMode(c, a[1], 0, 0x2190, uint64(fd)+1); err != nil {
+				return -EFAULT
+			}
 			return 0
 		}
 		return -EBADF
 	}
-	writeStat(c, a[1], int64(len(c.fileData(f))), false, f.path)
+	switch f.kind {
+	case fkNull, fkZero, fkRandom:
+		if err := writeStatMode(c, a[1], 0, 0x21b6, inoFor(f.path)); err != nil {
+			return -EFAULT
+		}
+		return 0
+	case fkDir:
+		if err := writeStat(c, a[1], 4096, true, f.path); err != nil {
+			return -EFAULT
+		}
+		return 0
+	case fkPipeR, fkPipeW:
+		if err := writeStatMode(c, a[1], 0, 0x1180, uint64(0x9000+f.pipeID)); err != nil { // S_IFIFO|0600
+			return -EFAULT
+		}
+		return 0
+	}
+	if err := writeStat(c, a[1], int64(len(c.fileData(f))), false, f.path); err != nil {
+		return -EFAULT
+	}
 	return 0
 }
 
 func sysNewfstatat(c *Context, a [6]uint64) int64 {
-	path := c.readCStr(a[1])
-	if c.dirs[path] {
-		writeStat(c, a[2], 4096, true, path)
-		if c.Verbose {
-			fmt.Printf("[newfstatat] %q -> dir\n", path)
-		}
-		return 0
+	const atEmptyPath = 0x1000
+	if a[3]&atEmptyPath != 0 && c.readCStr(a[1]) == "" {
+		return sysFstat(c, [6]uint64{a[0], a[2]})
 	}
-	var size int64 = -1
-	if data, err := c.VFS.Read(path); err == nil {
-		size = int64(len(data))
-	} else if w, ok := c.wstore()[path]; ok {
-		size = int64(len(w))
-	}
-	if size < 0 {
+	p := c.resolveAt(a[0], a[1])
+	size, _, mode, ok := c.pathExists(p)
+	if !ok {
 		if c.Verbose {
-			fmt.Printf("[newfstatat] %q -> ENOENT\n", path)
+			fmt.Printf("[newfstatat] %q -> ENOENT\n", p)
 		}
 		return -ENOENT
 	}
-	writeStat(c, a[2], size, false, path)
+	if err := writeStatMode(c, a[2], size, mode, inoFor(p)); err != nil {
+		return -EFAULT
+	}
 	if c.Verbose {
-		fmt.Printf("[newfstatat] %q -> size=%d\n", path, size)
+		fmt.Printf("[newfstatat] %q -> size=%d mode=%#x\n", p, size, mode)
+	}
+	return 0
+}
+
+// sysStatfs / sysFstatfs fills Linux LP64 `struct statfs` (120 bytes) with
+// realistic ext4 metrics so free-space / filesystem-magic checks pass.
+func sysStatfs(c *Context, a [6]uint64) int64 {
+	var st [120]byte
+	put := func(off int, v uint64) { binary.LittleEndian.PutUint64(st[off:], v) }
+	put(0, 0xef53)       // f_type = EXT4_SUPER_MAGIC
+	put(8, 4096)         // f_bsize
+	put(16, 16*1024*256) // f_blocks (16 GiB)
+	put(24, 8*1024*256)  // f_bfree  (8 GiB)
+	put(32, 8*1024*256)  // f_bavail (8 GiB)
+	put(40, 1000000)     // f_files
+	put(48, 900000)      // f_ffree
+	put(64, 255)         // f_namelen
+	put(72, 4096)        // f_frsize
+	if err := c.B.MemWrite(a[1], st[:]); err != nil {
+		return -EFAULT
+	}
+	return 0
+}
+
+func sysGetresugid(c *Context, a [6]uint64) int64 {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], 10000)
+	for i := 0; i < 3; i++ {
+		if a[i] != 0 {
+			if err := c.B.MemWrite(a[i], b[:]); err != nil {
+				return -EFAULT
+			}
+		}
 	}
 	return 0
 }
@@ -714,7 +1563,9 @@ func sysFutex(c *Context, a [6]uint64) int64 {
 func sysExit(c *Context, a [6]uint64) int64 {
 	c.Exited = true
 	c.ExitCode = int(int32(a[0]))
-	fmt.Printf("[syscall] exit_group(%d) — guest requested exit; stopping\n", c.ExitCode)
+	if c.Verbose {
+		fmt.Printf("[syscall] exit_group(%d) — guest requested exit; stopping\n", c.ExitCode)
+	}
 	_ = c.B.Stop()
 	return 0
 }
@@ -736,7 +1587,6 @@ func sysBrk(c *Context, a [6]uint64) int64 {
 	return int64(want)
 }
 
-// nowTime returns the host clock, or the pinned Epoch if one was set.
 func (c *Context) nowTime() time.Time {
 	if c.Epoch != 0 {
 		return time.Unix(c.Epoch, 0)
@@ -749,26 +1599,58 @@ func sysClockGettime(c *Context, a [6]uint64) int64 {
 	var b [16]byte
 	binary.LittleEndian.PutUint64(b[0:], uint64(now.Unix()))
 	binary.LittleEndian.PutUint64(b[8:], uint64(now.Nanosecond()))
-	c.B.MemWrite(a[1], b[:])
+	if err := c.B.MemWrite(a[1], b[:]); err != nil {
+		return -EFAULT
+	}
+	return 0
+}
+
+func sysClockGetres(c *Context, a [6]uint64) int64 {
+	if a[1] != 0 {
+		var b [16]byte
+		binary.LittleEndian.PutUint64(b[8:], 1) // 1 ns resolution
+		if err := c.B.MemWrite(a[1], b[:]); err != nil {
+			return -EFAULT
+		}
+	}
 	return 0
 }
 
 func sysGettimeofday(c *Context, a [6]uint64) int64 {
-	now := c.nowTime()
-	var b [16]byte
-	binary.LittleEndian.PutUint64(b[0:], uint64(now.Unix()))
-	binary.LittleEndian.PutUint64(b[8:], uint64(now.Nanosecond()/1000)) // usec
-	c.B.MemWrite(a[0], b[:])
+	if a[0] != 0 {
+		now := c.nowTime()
+		var b [16]byte
+		binary.LittleEndian.PutUint64(b[0:], uint64(now.Unix()))
+		binary.LittleEndian.PutUint64(b[8:], uint64(now.Nanosecond()/1000))
+		if err := c.B.MemWrite(a[0], b[:]); err != nil {
+			return -EFAULT
+		}
+	}
 	return 0
 }
 
-// sysGetrandom fills the guest buffer with real entropy, or with a pinned
-// ChaCha8 stream when RandSeed is set (see Context.RandSeed).
-//
-// It fills in bounded chunks so a bogus guest length can't drive a huge host
-// allocation, and it honours the MemWrite error instead of reporting bytes that
-// never landed — Linux returns -EFAULT for an unwritable buffer and a short
-// count if only part of it is writable.
+func sysTimes(c *Context, a [6]uint64) int64 {
+	if a[0] != 0 {
+		var tms [32]byte // 4 x clock_t (int64)
+		binary.LittleEndian.PutUint64(tms[0:], 10)
+		binary.LittleEndian.PutUint64(tms[8:], 2)
+		if err := c.B.MemWrite(a[0], tms[:]); err != nil {
+			return -EFAULT
+		}
+	}
+	return 100000
+}
+
+func sysGetrusage(c *Context, a [6]uint64) int64 {
+	if a[1] != 0 {
+		var ru [144]byte // sizeof(struct rusage) on LP64
+		if err := c.B.MemWrite(a[1], ru[:]); err != nil {
+			return -EFAULT
+		}
+	}
+	return 0
+}
+
 func sysGetrandom(c *Context, a [6]uint64) int64 {
 	dst, n := a[0], a[1]
 	if n > maxRWLen {
@@ -799,34 +1681,28 @@ func sysGetrandom(c *Context, a [6]uint64) int64 {
 }
 
 func sysMunmap(c *Context, a [6]uint64) int64 {
-	c.Mem.Munmap(a[0], a[1])
-	c.B.MemUnmap(a[0], pageUp(a[1]))
+	if a[1] == 0 || a[0]&0xfff != 0 {
+		return -EINVAL
+	}
+	if c.Mem != nil {
+		c.Mem.Munmap(a[0], a[1])
+	}
+	_ = c.B.MemUnmap(a[0], pageUp(a[1]))
 	return 0
 }
 
 func sysMprotect(c *Context, a [6]uint64) int64 {
-	// Page-granular protect on the backend; mem.Space bookkeeping is best-effort
-	// (bionic protects sub-ranges of larger mappings, e.g. thread stack guards).
-	_ = c.Mem.Protect(a[0], a[1], int(a[2]))
+	if c.Mem != nil {
+		_ = c.Mem.Protect(a[0], a[1], int(a[2]))
+	}
 	if err := c.B.MemProtect(a[0]&^0xfff, pageUp(a[1]), int(a[2])); err != nil {
 		return -EPERM
 	}
 	return 0
 }
 
-func todo(name string) Handler {
-	return func(c *Context, _ [6]uint64) int64 {
-		if c.Verbose {
-			fmt.Printf("[syscall] TODO %s -> stub 0\n", name)
-		}
-		return 0 // optimistic stub; replace with a real impl when it matters
-	}
-}
-
 func pageUp(x uint64) uint64 { return (x + 0xfff) &^ 0xfff }
 
-// sysUname fills `struct utsname` (6 × 65-byte NUL-padded fields) with Android-ish
-// values so libc's uname()-based checks succeed.
 func sysUname(c *Context, a [6]uint64) int64 {
 	var buf [6 * 65]byte
 	set := func(i int, s string) { copy(buf[i*65:i*65+64], s) }
@@ -836,18 +1712,13 @@ func sysUname(c *Context, a [6]uint64) int64 {
 	set(3, "#1 SMP PREEMPT")
 	set(4, "aarch64")
 	set(5, "localdomain")
-	c.B.MemWrite(a[0], buf[:])
+	if err := c.B.MemWrite(a[0], buf[:]); err != nil {
+		return -EFAULT
+	}
 	return 0
 }
 
-// sysSysinfo fills a plausible `struct sysinfo` (LP64 layout) — enough RAM/uptime
-// for libc heuristics; not real host stats.
 func sysSysinfo(c *Context, a [6]uint64) int64 {
-	// sizeof(struct sysinfo) is 112 on LP64: uptime(0) loads[3](8) totalram(32)
-	// freeram(40) sharedram(48) bufferram(56) totalswap(64) freeswap(72)
-	// procs(80) pad(82) totalhigh(88) freehigh(96) mem_unit(104) _f[0].
-	// Writing more smashes the caller's stack — bionic's get_nprocs() puts this
-	// struct on the stack, so an over-long write lands on its canary.
 	var st [112]byte
 	put := func(off int, v uint64) { binary.LittleEndian.PutUint64(st[off:], v) }
 	put(0, 1000)                               // uptime (s)
@@ -855,22 +1726,39 @@ func sysSysinfo(c *Context, a [6]uint64) int64 {
 	put(40, 2*1024*1024*1024)                  // freeram
 	binary.LittleEndian.PutUint16(st[80:], 64) // procs
 	binary.LittleEndian.PutUint32(st[104:], 1) // mem_unit (bytes)
-	c.B.MemWrite(a[0], st[:])
+	if err := c.B.MemWrite(a[0], st[:]); err != nil {
+		return -EFAULT
+	}
 	return 0
 }
 
-// sysReadlinkat resolves the handful of /proc symlinks libc reads at startup.
 func sysReadlinkat(c *Context, a [6]uint64) int64 {
-	path := c.readCStr(a[1])
+	p := c.resolveAt(a[0], a[1])
+	pidPrefix := "/proc/" + strconv.Itoa(c.Pid) + "/"
+	if strings.HasPrefix(p, pidPrefix) {
+		p = "/proc/self/" + strings.TrimPrefix(p, pidPrefix)
+	}
 	var target string
-	switch path {
-	case "/proc/self/exe":
+	switch {
+	case p == "/proc/self/exe":
 		target = "/system/bin/app_process64"
-	case "/proc/self/cwd":
+	case p == "/proc/self/cwd", p == "/proc/self/root":
 		target = "/"
+	case strings.HasPrefix(p, "/proc/self/fd/"):
+		fdNum, err := strconv.Atoi(strings.TrimPrefix(p, "/proc/self/fd/"))
+		if err != nil {
+			return -ENOENT
+		}
+		if fdNum >= 0 && fdNum <= 2 {
+			target = "/dev/pts/0"
+		} else if f := c.fdTable()[int32(fdNum)]; f != nil {
+			target = f.path
+		} else {
+			return -ENOENT
+		}
 	default:
 		if c.Verbose {
-			fmt.Printf("[readlinkat] %q -> ENOENT\n", path)
+			fmt.Printf("[readlinkat] %q -> ENOENT\n", p)
 		}
 		return -ENOENT
 	}
@@ -878,28 +1766,145 @@ func sysReadlinkat(c *Context, a [6]uint64) int64 {
 	if n > a[3] {
 		n = a[3]
 	}
-	c.B.MemWrite(a[2], []byte(target)[:n])
+	if err := c.B.MemWrite(a[2], []byte(target)[:n]); err != nil {
+		return -EFAULT
+	}
 	return int64(n)
 }
 
-// sysGetdents64 reports an empty directory (end-of-stream). A real enumeration
-// of the VFS could go here; empty is correct and safe for callers that iterate.
-func sysGetdents64(c *Context, a [6]uint64) int64 { return 0 }
+func (c *Context) dirEntries(dir string) []vfs.DirEntry {
+	seen := map[string]bool{".": true, "..": true}
+	out := []vfs.DirEntry{
+		{Name: ".", IsDir: true},
+		{Name: "..", IsDir: true},
+	}
+	add := func(name string, isDir bool) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, vfs.DirEntry{Name: name, IsDir: isDir})
+	}
 
-// sysGetcwd writes the current working directory (root) including the NUL.
+	if dir == "/proc/self/fd" || dir == "/proc/"+strconv.Itoa(c.Pid)+"/fd" {
+		add("0", false)
+		add("1", false)
+		add("2", false)
+		var fds []int
+		for fd := range c.fdTable() {
+			fds = append(fds, int(fd))
+		}
+		sort.Ints(fds)
+		for _, fd := range fds {
+			add(strconv.Itoa(fd), false)
+		}
+		return out
+	}
+
+	if c.VFS != nil {
+		if ents, ok := c.VFS.ListDir(dir); ok {
+			for _, e := range ents {
+				if !c.deleted[path.Join(dir, e.Name)] {
+					add(e.Name, e.IsDir)
+				}
+			}
+		}
+	}
+
+	prefix := dir + "/"
+	if dir == "/" {
+		prefix = "/"
+	}
+	for k := range c.wfiles {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if i := strings.IndexByte(rest, '/'); i >= 0 {
+				add(rest[:i], true)
+			} else {
+				add(rest, false)
+			}
+		}
+	}
+	for k := range c.dirs {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest == "" {
+				continue
+			}
+			if i := strings.IndexByte(rest, '/'); i >= 0 {
+				add(rest[:i], true)
+			} else {
+				add(rest, true)
+			}
+		}
+	}
+	return out
+}
+
+// sysGetdents64 enumerates directory entries as `struct linux_dirent64`.
+func sysGetdents64(c *Context, a [6]uint64) int64 {
+	f := c.fdTable()[int32(a[0])]
+	if f == nil {
+		return -EBADF
+	}
+	if f.kind != fkDir {
+		return -ENOTDIR
+	}
+	bufAddr, bufSize := a[1], a[2]
+	ents := c.dirEntries(f.path)
+	if int(f.pos) >= len(ents) {
+		return 0
+	}
+
+	var buf []byte
+	idx := int(f.pos)
+	for idx < len(ents) {
+		e := ents[idx]
+		recLen := (19 + len(e.Name) + 1 + 7) &^ 7
+		if uint64(len(buf)+recLen) > bufSize {
+			if len(buf) == 0 {
+				return -EINVAL
+			}
+			break
+		}
+		rec := make([]byte, recLen)
+		fullPath := path.Join(f.path, e.Name)
+		dtype := byte(8) // DT_REG
+		if e.IsDir {
+			dtype = 4 // DT_DIR
+		}
+		if f.path == "/proc/self/fd" && e.Name != "." && e.Name != ".." {
+			dtype = 10 // DT_LNK
+		}
+		binary.LittleEndian.PutUint64(rec[0:], inoFor(fullPath))
+		binary.LittleEndian.PutUint64(rec[8:], uint64(idx+1))
+		binary.LittleEndian.PutUint16(rec[16:], uint16(recLen))
+		rec[18] = dtype
+		copy(rec[19:], e.Name)
+		buf = append(buf, rec...)
+		idx++
+	}
+	if err := c.B.MemWrite(bufAddr, buf); err != nil {
+		return -EFAULT
+	}
+	f.pos = int64(idx)
+	return int64(len(buf))
+}
+
 func sysGetcwd(c *Context, a [6]uint64) int64 {
 	cwd := []byte("/\x00")
 	if uint64(len(cwd)) > a[1] {
 		return -ERANGE
 	}
-	c.B.MemWrite(a[0], cwd)
+	if err := c.B.MemWrite(a[0], cwd); err != nil {
+		return -EFAULT
+	}
 	return int64(len(cwd))
 }
 
-// sysPrlimit64 returns sensible RLIMITs (stack 8 MiB, files 1024, else infinity).
 func sysPrlimit64(c *Context, a [6]uint64) int64 {
 	if old := a[3]; old != 0 {
-		cur, max := ^uint64(0), ^uint64(0) // RLIM_INFINITY
+		cur, max := ^uint64(0), ^uint64(0)
 		switch a[1] {
 		case 3: // RLIMIT_STACK
 			cur, max = 8*1024*1024, 8*1024*1024
@@ -909,13 +1914,13 @@ func sysPrlimit64(c *Context, a [6]uint64) int64 {
 		var b [16]byte
 		binary.LittleEndian.PutUint64(b[0:], cur)
 		binary.LittleEndian.PutUint64(b[8:], max)
-		c.B.MemWrite(old, b[:])
+		if err := c.B.MemWrite(old, b[:]); err != nil {
+			return -EFAULT
+		}
 	}
 	return 0
 }
 
-// sysIoctl is a permissive no-op (success); the sign path issues no meaningful
-// ioctls. Logged under -v so a load-bearing one is noticeable.
 func sysIoctl(c *Context, a [6]uint64) int64 {
 	if c.Verbose {
 		fmt.Printf("[ioctl] fd=%d req=0x%x -> 0\n", a[0], a[1])
@@ -923,9 +1928,8 @@ func sysIoctl(c *Context, a [6]uint64) int64 {
 	return 0
 }
 
-// sysSchedGetaffinity reports up to 8 online CPUs and returns the mask byte count.
 func sysSchedGetaffinity(c *Context, a [6]uint64) int64 {
-	n := a[1] // cpusetsize
+	n := a[1]
 	if n == 0 {
 		return -EINVAL
 	}
@@ -934,42 +1938,33 @@ func sysSchedGetaffinity(c *Context, a [6]uint64) int64 {
 	}
 	mask := make([]byte, n)
 	mask[0] = 0xFF // CPUs 0..7 online
-	c.B.MemWrite(a[2], mask)
+	if err := c.B.MemWrite(a[2], mask); err != nil {
+		return -EFAULT
+	}
 	return int64(n)
 }
 
-// sysStatx fills a minimal `struct statx` (like newfstatat, statx ABI).
 func sysStatx(c *Context, a [6]uint64) int64 {
-	path := c.readCStr(a[1])
-	var size int64 = -1
-	isDir := c.dirs[path]
-	switch {
-	case isDir:
-		size = 4096
-	default:
-		if data, err := c.VFS.Read(path); err == nil {
-			size = int64(len(data))
-		} else if w, ok := c.wstore()[path]; ok {
-			size = int64(len(w))
-		}
-	}
-	if size < 0 {
+	p := c.resolveAt(a[0], a[1])
+	size, _, mode, ok := c.pathExists(p)
+	if !ok {
 		if c.Verbose {
-			fmt.Printf("[statx] %q -> ENOENT\n", path)
+			fmt.Printf("[statx] %q -> ENOENT\n", p)
 		}
 		return -ENOENT
 	}
 	var st [256]byte
-	mode := uint16(0x81a4) // S_IFREG|0644
-	if isDir {
-		mode = 0x41ed // S_IFDIR|0755
-	}
-	binary.LittleEndian.PutUint32(st[0:], 0x7ff)                   // stx_mask (basic)
+	binary.LittleEndian.PutUint32(st[0:], 0x7ff)                   // stx_mask
 	binary.LittleEndian.PutUint32(st[4:], 0x1000)                  // stx_blksize
 	binary.LittleEndian.PutUint32(st[16:], 1)                      // stx_nlink
-	binary.LittleEndian.PutUint16(st[28:], mode)                   // stx_mode
+	binary.LittleEndian.PutUint32(st[20:], 10000)                  // stx_uid
+	binary.LittleEndian.PutUint32(st[24:], 10000)                  // stx_gid
+	binary.LittleEndian.PutUint16(st[28:], uint16(mode))           // stx_mode
+	binary.LittleEndian.PutUint64(st[32:], inoFor(p))              // stx_ino
 	binary.LittleEndian.PutUint64(st[40:], uint64(size))           // stx_size
 	binary.LittleEndian.PutUint64(st[48:], uint64((size+511)/512)) // stx_blocks
-	c.B.MemWrite(a[4], st[:])
+	if err := c.B.MemWrite(a[4], st[:]); err != nil {
+		return -EFAULT
+	}
 	return 0
 }

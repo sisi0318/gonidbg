@@ -100,21 +100,19 @@ func dynErr(op string, code C.int) error {
 }
 
 func dynRegMap(r Reg) C.int {
-	switch r {
-	case RegX0, RegX1, RegX2, RegX3, RegX4, RegX5, RegX6, RegX7, RegX8, RegX9, RegX10:
-		return C.int(r - RegX0) // emu.RegX0..RegX10 are contiguous -> 0..10
-	case RegX23:
-		return 23
-	case RegSP:
+	switch {
+	case r >= RegX0 && r <= RegX30:
+		return C.int(r - RegX0)
+	case r == RegSP:
 		return C.DYN_REG_SP
-	case RegPC:
+	case r == RegPC:
 		return C.DYN_REG_PC
-	case RegLR:
-		return 30 // X30
-	case RegNZCV:
+	case r == RegNZCV:
 		return C.DYN_REG_NZCV
-	case RegTPIDR_EL0:
+	case r == RegTPIDR_EL0:
 		return C.DYN_REG_TPIDR_EL0
+	case r >= RegD0 && r <= RegD7:
+		return C.DYN_REG_D0 + C.int(r-RegD0)
 	default:
 		return -1
 	}
@@ -136,6 +134,14 @@ func (b *dynarmicBackend) ReadGPRegs() ([34]uint64, error) {
 	var out [34]uint64
 	if e := C.dyn_read_gpregs(b.e, (*C.uint64_t)(unsafe.Pointer(&out[0]))); e != C.DYN_OK {
 		return out, dynErr("read_gpregs", e)
+	}
+	return out, nil
+}
+
+func (b *dynarmicBackend) ReadVecRegs() ([32][2]uint64, error) {
+	var out [32][2]uint64
+	if e := C.dyn_read_vecregs(b.e, (*C.uint64_t)(unsafe.Pointer(&out[0][0]))); e != C.DYN_OK {
+		return out, dynErr("read_vecregs", e)
 	}
 	return out, nil
 }
@@ -208,6 +214,23 @@ func (b *dynarmicBackend) Start(begin, until uint64) error {
 	return dynErr("emu_start", C.dyn_emu_start(b.e, C.uint64_t(begin), C.uint64_t(until)))
 }
 
+func (b *dynarmicBackend) FastCall(addr, until uint64, args []uint64) (uint64, uint64, error) {
+	var aptr *C.uint64_t
+	n := len(args)
+	if n > 8 {
+		n = 8
+	}
+	if n > 0 {
+		aptr = (*C.uint64_t)(unsafe.Pointer(&args[0]))
+	}
+	var x0, pc C.uint64_t
+	rc := C.dyn_fast_call(b.e, C.uint64_t(addr), C.uint64_t(until), aptr, C.int(n), &x0, &pc)
+	if rc != C.DYN_OK {
+		return uint64(x0), uint64(pc), dynErr("emu_start", rc)
+	}
+	return uint64(x0), uint64(pc), nil
+}
+
 // StartCount: dynarmic's run has its own tick budget and no public instruction
 // limit, so the count is advisory — run normally (the scheduler also preempts
 // via the interrupt budget, which works on both engines).
@@ -249,6 +272,31 @@ func (c *dynContext) Free() error {
 		c.p = nil
 	}
 	return nil
+}
+
+type dynMemSnap struct{ p *C.dyn_memsnap }
+
+func (m *dynMemSnap) Free() {
+	if m.p != nil {
+		C.dyn_mem_snapshot_free(m.p)
+		m.p = nil
+	}
+}
+
+func (b *dynarmicBackend) SnapshotMem() (MemSnapshot, error) {
+	p := C.dyn_mem_snapshot(b.e)
+	if p == nil {
+		return nil, dynErr("mem_snapshot", C.DYN_ERR_NOMEM)
+	}
+	return &dynMemSnap{p: p}, nil
+}
+
+func (b *dynarmicBackend) RestoreMem(ms MemSnapshot) error {
+	dm, ok := ms.(*dynMemSnap)
+	if !ok || dm.p == nil {
+		return dynErr("mem_restore", C.DYN_ERR)
+	}
+	return dynErr("mem_restore", C.dyn_mem_restore(b.e, dm.p))
 }
 
 func (b *dynarmicBackend) FlushCache() error {

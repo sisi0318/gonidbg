@@ -1,0 +1,276 @@
+package emulator
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+// Pool manages a fixed-size pool of pre-booted, snapshotted *Emulator workers
+// for concurrent request serving (e.g. HTTP/gRPC signature or encryption RPCs).
+//
+// Each worker is booted once with Config, optionally customized by initFn (e.g.
+// ReplaceSymbol, SetProperty, RunThreads, warm-up call), and snapshotted.
+// Every Pool.Do (or Pool.Acquire) rewinds the leased worker via Restore before
+// handing it out so requests never observe cross-call state drift. If Restore
+// fails or a caller marks a Lease as broken, the pool transparently reboots a
+// fresh worker in its place.
+type Pool struct {
+	cfg    Config
+	initFn func(*Emulator) error
+	ch     chan *poolWorker
+	size   int
+
+	mu     sync.Mutex
+	closed bool
+
+	calls    atomic.Uint64
+	errors   atomic.Uint64
+	restores atomic.Uint64
+	reboots  atomic.Uint64
+}
+
+type poolWorker struct {
+	emu    *Emulator
+	snap   *Snapshot
+	dirty  bool // false right after initial Snapshot; true after first use
+	broken bool
+}
+
+// PoolStats reports lifetime and point-in-time metrics for a Pool.
+type PoolStats struct {
+	Size      int
+	Available int
+	Calls     uint64
+	Errors    uint64
+	Restores  uint64
+	Reboots   uint64
+}
+
+// NewPool boots size workers, runs initFn (if non-nil) on each, captures a
+// post-init Snapshot per worker, and returns a concurrency-safe Pool.
+func NewPool(size int, cfg Config, initFn func(*Emulator) error) (*Pool, error) {
+	if size <= 0 {
+		return nil, fmt.Errorf("emulator.NewPool: size must be > 0 (got %d)", size)
+	}
+	p := &Pool{
+		cfg:    cfg,
+		initFn: initFn,
+		ch:     make(chan *poolWorker, size),
+		size:   size,
+	}
+	workers := make([]*poolWorker, 0, size)
+	for i := 0; i < size; i++ {
+		w, err := p.bootWorker()
+		if err != nil {
+			for _, prev := range workers {
+				prev.close()
+			}
+			return nil, fmt.Errorf("emulator.NewPool: worker %d: %w", i, err)
+		}
+		workers = append(workers, w)
+	}
+	for _, w := range workers {
+		p.ch <- w
+	}
+	return p, nil
+}
+
+func (p *Pool) bootWorker() (*poolWorker, error) {
+	e, err := New(p.cfg)
+	if err != nil {
+		return nil, err
+	}
+	if p.initFn != nil {
+		if err := p.initFn(e); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+	}
+	snap, err := e.Snapshot()
+	if err != nil {
+		_ = e.Close()
+		return nil, err
+	}
+	return &poolWorker{emu: e, snap: snap}, nil
+}
+
+func (w *poolWorker) close() {
+	if w == nil {
+		return
+	}
+	if w.snap != nil {
+		w.snap.Free()
+		w.snap = nil
+	}
+	if w.emu != nil {
+		_ = w.emu.Close()
+		w.emu = nil
+	}
+}
+
+// Lease holds exclusive ownership of one pooled Emulator until Release.
+type Lease struct {
+	pool     *Pool
+	worker   *poolWorker
+	released bool
+}
+
+// Emu returns the exclusively leased Emulator instance.
+func (l *Lease) Emu() *Emulator {
+	if l == nil || l.worker == nil {
+		return nil
+	}
+	return l.worker.emu
+}
+
+// Discard marks the leased worker for full reboot when Release is called (use
+// after an unrecoverable guest fault or timeout).
+func (l *Lease) Discard() {
+	if l != nil && l.worker != nil {
+		l.worker.broken = true
+	}
+}
+
+// Release returns the leased worker to the Pool (or closes it if the Pool was
+// closed while the lease was held). Safe to call more than once.
+func (l *Lease) Release() {
+	if l == nil || l.released {
+		return
+	}
+	l.released = true
+	l.pool.putWorker(l.worker)
+	l.worker = nil
+}
+
+// Acquire checks out a pristine worker, respecting ctx cancellation/deadline.
+// Always call Lease.Release() when done (or prefer Pool.Do).
+func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
+	if p.isClosed() {
+		return nil, errPoolClosed
+	}
+	var w *poolWorker
+	select {
+	case w = <-p.ch:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if p.isClosed() {
+		w.close()
+		return nil, errPoolClosed
+	}
+	if w.broken {
+		nw, err := p.reboot(w)
+		if err != nil {
+			p.putWorker(w)
+			return nil, err
+		}
+		w = nw
+	} else if w.dirty {
+		if err := w.emu.Restore(w.snap); err != nil {
+			nw, rerr := p.reboot(w)
+			if rerr != nil {
+				p.putWorker(w)
+				return nil, fmt.Errorf("pool restore failed (%v) and reboot failed: %w", err, rerr)
+			}
+			w = nw
+		} else {
+			p.restores.Add(1)
+		}
+	}
+	w.dirty = true
+	return &Lease{pool: p, worker: w}, nil
+}
+
+// Do acquires a pristine worker, runs fn(e), and releases the worker back to
+// the pool even if fn errors or panics.
+func (p *Pool) Do(ctx context.Context, fn func(e *Emulator) error) (err error) {
+	lease, err := p.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	p.calls.Add(1)
+	defer func() {
+		if r := recover(); r != nil {
+			lease.Discard()
+			p.errors.Add(1)
+			lease.Release()
+			panic(r)
+		}
+		if err != nil {
+			p.errors.Add(1)
+			if exited, _ := lease.Emu().GuestExited(); exited {
+				// Restore rewinds GuestExited cleanly, so keep worker warm.
+			}
+		}
+		lease.Release()
+	}()
+	return fn(lease.Emu())
+}
+
+func (p *Pool) reboot(old *poolWorker) (*poolWorker, error) {
+	nw, err := p.bootWorker()
+	if err != nil {
+		old.broken = true
+		return nil, err
+	}
+	old.close()
+	p.reboots.Add(1)
+	return nw, nil
+}
+
+func (p *Pool) putWorker(w *poolWorker) {
+	if w == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		w.close()
+		return
+	}
+	p.ch <- w
+}
+
+func (p *Pool) isClosed() bool {
+	p.mu.Lock()
+	c := p.closed
+	p.mu.Unlock()
+	return c
+}
+
+// Stats returns a snapshot of Pool metrics.
+func (p *Pool) Stats() PoolStats {
+	return PoolStats{
+		Size:      p.size,
+		Available: len(p.ch),
+		Calls:     p.calls.Load(),
+		Errors:    p.errors.Load(),
+		Restores:  p.restores.Load(),
+		Reboots:   p.reboots.Load(),
+	}
+}
+
+// Close shuts down the pool and frees all currently idle workers; any leased
+// workers are freed as soon as their Lease.Release() runs.
+func (p *Pool) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	for {
+		select {
+		case w := <-p.ch:
+			w.close()
+		default:
+			return nil
+		}
+	}
+}
+
+var errPoolClosed = fmt.Errorf("emulator.Pool: closed")

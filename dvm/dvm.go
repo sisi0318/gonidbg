@@ -1,17 +1,16 @@
 // Package dvm is the fake Dalvik/ART runtime: the JavaVM + JNIEnv the native
-// library talks to. It is unidbg's single biggest value-add and the bulk of a
-// Go port's hand-written code.
+// library talks to.
 //
 // How it works (same shape as unidbg):
 //   - A JNIEnv struct lives in guest memory; each of its ~232 function-pointer
 //     slots points at an SVC trampoline. When the .so calls e.g.
 //     CallStaticObjectMethodV, the SVC traps to the host, we read the args from
 //     registers/varargs, look up the target by its "class->method(sig)" string,
-//     and invoke a Jni callback (below). The return value is boxed back into a
-//     guest jobject handle.
+//     and invoke a Jni callback. The return value is boxed back into a guest
+//     jobject handle.
 //   - Objects never live in guest memory; they are Go values held in a
 //     registry and referenced by opaque integer handles (jobject/jclass/jstring
-//     are just those handles). This is exactly unidbg's DvmObject model.
+//     are just those handles). This mirrors unidbg's DvmObject model.
 package dvm
 
 import (
@@ -22,21 +21,20 @@ import (
 // Ref is an opaque guest-side handle (jobject/jclass/jstring/jarray).
 type Ref int32
 
+// DirectBuffer backs NIO DirectByteBuffer objects created via NewDirectByteBuffer.
+type DirectBuffer struct {
+	Addr     uint64
+	Capacity int64
+}
+
 // Object is any boxed Java value.
 type Object struct {
-	Class *Class
-	Value any // Go-side payload: string, []byte, int64, *Class, or arbitrary
-	// fields backs Set<Type>Field/Get<Type>Field. The canonical JNI "native peer"
-	// idiom — nativeInit() stashing a context pointer with SetLongField and every
-	// later entry point reading it back with GetLongField — only works if a value
-	// the guest wrote is a value the guest can read. Without storage the getter
-	// falls to the Jni handler, which by default returns 0, and the .so
-	// dereferences NULL. Keyed by the "Class->name:Sig" string the dispatcher
-	// builds. Use Field/SetField; nil until first write.
+	Class  *Class
+	Value  any // Go-side payload: string, []byte, []int32, DirectBuffer, *Class, or arbitrary
 	fields map[string]any
 }
 
-// SetField stores a field value on this object (see Object.fields).
+// SetField stores a field value on this object.
 func (o *Object) SetField(sig string, v any) {
 	if o.fields == nil {
 		o.fields = map[string]any{}
@@ -44,8 +42,7 @@ func (o *Object) SetField(sig string, v any) {
 	o.fields[sig] = v
 }
 
-// Field returns a previously stored field value. ok is false when the guest (or
-// host) never wrote one, in which case the caller should ask the Jni handler.
+// Field returns a previously stored field value.
 func (o *Object) Field(sig string) (v any, ok bool) {
 	if o.fields == nil {
 		return nil, false
@@ -54,27 +51,49 @@ func (o *Object) Field(sig string) (v any, ok bool) {
 	return
 }
 
-// clone copies the object for snapshotting: the field map is per-call mutable
-// state and must not be shared with the snapshot, or a write during call N
-// would still be visible after the rewind. Value is deliberately shared — it is
-// the host-supplied payload, and copying it would change ArgBytes semantics.
+func clonePayload(v any) any {
+	switch s := v.(type) {
+	case []byte:
+		return append([]byte(nil), s...)
+	case []bool:
+		return append([]bool(nil), s...)
+	case []uint16:
+		return append([]uint16(nil), s...)
+	case []int16:
+		return append([]int16(nil), s...)
+	case []int32:
+		return append([]int32(nil), s...)
+	case []int64:
+		return append([]int64(nil), s...)
+	case []float32:
+		return append([]float32(nil), s...)
+	case []float64:
+		return append([]float64(nil), s...)
+	case []Ref:
+		return append([]Ref(nil), s...)
+	default:
+		return v
+	}
+}
+
 func (o *Object) clone() *Object {
-	c := &Object{Class: o.Class, Value: o.Value}
+	c := &Object{Class: o.Class, Value: clonePayload(o.Value)}
 	if o.fields != nil {
 		c.fields = make(map[string]any, len(o.fields))
 		for k, v := range o.fields {
-			c.fields[k] = v
+			c.fields[k] = clonePayload(v)
 		}
 	}
 	return c
 }
 
-// Class is a resolved Java class plus its registered methods/fields.
+// Class is a resolved Java class plus its registered methods, fields, and hierarchy.
 type Class struct {
-	Name    string
-	Super   *Class
-	methods map[string]*Method // key: "name(sig)"
-	fields  map[string]*Field
+	Name       string
+	Super      *Class
+	Interfaces []*Class
+	methods    map[string]*Method // key: "name(sig)"
+	fields     map[string]*Field  // key: "name:sig"
 }
 
 type Method struct {
@@ -89,45 +108,63 @@ type Field struct {
 	Static    bool
 }
 
-// Jni is the host callback surface, mirroring unidbg's AbstractJni. The host app
-// overrides a handful of these; everything else falls through to defaults
-// (embed AbstractJni so you only implement what your .so actually calls).
-//
-// The "...V" suffix is unidbg's: it is the variadic dispatch path (Call*MethodV
-// with a decoded VaList), which is what the JNIEnv trampoline routes to.
+// Jni is the host callback surface, mirroring unidbg's AbstractJni. Embed
+// AbstractJni in your implementation so you only override the methods your .so
+// actually invokes.
 type Jni interface {
-	// AcceptMethod decides whether a RegisterNatives entry is accepted. Return
-	// false to make the emulator treat that native method as unresolved (it then
-	// can't be invoked) — used to force specific methods to fall through. Default
-	// (AbstractJni) returns true.
 	AcceptMethod(vm *VM, cls *Class, sig string, static bool) bool
 
-	// Call<Type>MethodV — instance method dispatch.
+	// Instance method dispatch.
 	CallObjectMethodV(vm *VM, obj *Object, sig string, args *VaList) *Object
 	CallBooleanMethodV(vm *VM, obj *Object, sig string, args *VaList) bool
+	CallByteMethodV(vm *VM, obj *Object, sig string, args *VaList) int8
+	CallCharMethodV(vm *VM, obj *Object, sig string, args *VaList) uint16
+	CallShortMethodV(vm *VM, obj *Object, sig string, args *VaList) int16
 	CallIntMethodV(vm *VM, obj *Object, sig string, args *VaList) int32
 	CallLongMethodV(vm *VM, obj *Object, sig string, args *VaList) int64
+	CallFloatMethodV(vm *VM, obj *Object, sig string, args *VaList) float32
+	CallDoubleMethodV(vm *VM, obj *Object, sig string, args *VaList) float64
 	CallVoidMethodV(vm *VM, obj *Object, sig string, args *VaList)
 
-	// CallStatic<Type>MethodV — static method dispatch.
+	// Static method dispatch.
 	CallStaticObjectMethodV(vm *VM, cls *Class, sig string, args *VaList) *Object
+	CallStaticBooleanMethodV(vm *VM, cls *Class, sig string, args *VaList) bool
+	CallStaticByteMethodV(vm *VM, cls *Class, sig string, args *VaList) int8
+	CallStaticCharMethodV(vm *VM, cls *Class, sig string, args *VaList) uint16
+	CallStaticShortMethodV(vm *VM, cls *Class, sig string, args *VaList) int16
 	CallStaticIntMethodV(vm *VM, cls *Class, sig string, args *VaList) int32
+	CallStaticLongMethodV(vm *VM, cls *Class, sig string, args *VaList) int64
+	CallStaticFloatMethodV(vm *VM, cls *Class, sig string, args *VaList) float32
+	CallStaticDoubleMethodV(vm *VM, cls *Class, sig string, args *VaList) float64
 	CallStaticVoidMethodV(vm *VM, cls *Class, sig string, args *VaList)
 
-	// Field access. Only consulted when the guest has not itself written the
-	// field — see Object.SetField — so the native-peer idiom round-trips without
-	// the host modelling anything.
+	// Instance field access (consulted when not already written by guest).
 	GetObjectField(vm *VM, obj *Object, sig string) *Object
+	GetBooleanField(vm *VM, obj *Object, sig string) bool
 	GetIntField(vm *VM, obj *Object, sig string) int32
 	GetLongField(vm *VM, obj *Object, sig string) int64
-	GetBooleanField(vm *VM, obj *Object, sig string) bool
+	GetFloatField(vm *VM, obj *Object, sig string) float32
+	GetDoubleField(vm *VM, obj *Object, sig string) float64
 	SetObjectField(vm *VM, obj *Object, sig string, val *Object)
+	SetBooleanField(vm *VM, obj *Object, sig string, val bool)
+	SetIntField(vm *VM, obj *Object, sig string, val int32)
+	SetLongField(vm *VM, obj *Object, sig string, val int64)
+	SetFloatField(vm *VM, obj *Object, sig string, val float32)
+	SetDoubleField(vm *VM, obj *Object, sig string, val float64)
+
+	// Static field access.
 	GetStaticObjectField(vm *VM, cls *Class, sig string) *Object
+	GetStaticBooleanField(vm *VM, cls *Class, sig string) bool
 	GetStaticIntField(vm *VM, cls *Class, sig string) int32
 	GetStaticLongField(vm *VM, cls *Class, sig string) int64
+	GetStaticFloatField(vm *VM, cls *Class, sig string) float32
+	GetStaticDoubleField(vm *VM, cls *Class, sig string) float64
+	SetStaticObjectField(vm *VM, cls *Class, sig string, val *Object)
+	SetStaticBooleanField(vm *VM, cls *Class, sig string, val bool)
+	SetStaticIntField(vm *VM, cls *Class, sig string, val int32)
+	SetStaticLongField(vm *VM, cls *Class, sig string, val int64)
 
-	// NewObjectV constructs an instance (jobject) — return a boxed Object to
-	// override the default (an empty instance of cls).
+	// Object construction.
 	NewObjectV(vm *VM, cls *Class, sig string, args *VaList) *Object
 }
 
@@ -145,19 +182,28 @@ func NewVM() *VM {
 	return &VM{
 		classes: map[string]*Class{},
 		objs:    map[Ref]*Object{},
-		nextRef: 0x100, // start handles away from 0/low ints
+		nextRef: 0x100,
 		nextID:  0x7000_0001,
+		jni:     AbstractJni{},
 	}
 }
 
-func (vm *VM) SetJni(j Jni) { vm.jni = j }
-func (vm *VM) Jni() Jni     { return vm.jni }
+func (vm *VM) SetJni(j Jni) {
+	if j == nil {
+		j = AbstractJni{}
+	}
+	vm.jni = j
+}
+func (vm *VM) Jni() Jni { return vm.jni }
 
 // ResolveClass registers (or returns) a class by JNI name ("a/b/C").
 func (vm *VM) ResolveClass(name string, super ...*Class) *Class {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 	if c, ok := vm.classes[name]; ok {
+		if len(super) > 0 && c.Super == nil {
+			c.Super = super[0]
+		}
 		return c
 	}
 	c := &Class{Name: name, methods: map[string]*Method{}, fields: map[string]*Field{}}
@@ -180,6 +226,9 @@ func (vm *VM) NewObject(cls *Class, value any) Ref {
 
 // Box registers an already-constructed Object and returns a fresh handle.
 func (vm *VM) Box(o *Object) Ref {
+	if o == nil {
+		return 0
+	}
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 	r := vm.nextRef
@@ -188,11 +237,7 @@ func (vm *VM) Box(o *Object) Ref {
 	return r
 }
 
-// VMState snapshots the object-handle table so a reused VM hands out the same
-// jobject/jstring/... handles on every call (some native anti-tamper code is
-// sensitive to handle values). Class/method/field interning is deliberately
-// left untouched: those IDs are stable, deterministic caches and resetting the
-// counter without the caches would risk ID collisions.
+// VMState snapshots the object-handle table.
 type VMState struct {
 	nextRef Ref
 	objs    map[Ref]*Object
@@ -209,8 +254,7 @@ func (vm *VM) Snapshot() VMState {
 	return VMState{nextRef: vm.nextRef, objs: objs}
 }
 
-// Restore rewinds the handle table to a prior Snapshot, dropping every object
-// handed out since (transient local refs from previous calls).
+// Restore rewinds the handle table to a prior Snapshot.
 func (vm *VM) Restore(st VMState) {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
@@ -231,16 +275,19 @@ func (vm *VM) Deref(r Ref) *Object {
 	return vm.objs[r]
 }
 
-// MethodID / FieldID interning, keyed by "name(sig)".
+// MethodID interns a method by name + signature ("(II)I").
 func (c *Class) MethodID(vm *VM, name, sig string, static bool) *Method {
 	key := name + sig
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
 	if m, ok := c.methods[key]; ok {
+		if static {
+			m.Static = true
+		}
 		return m
 	}
-	vm.mu.Lock()
 	id := vm.nextID
 	vm.nextID++
-	vm.mu.Unlock()
 	m := &Method{ID: id, Name: name, Sig: sig, Static: static}
 	c.methods[key] = m
 	return m
@@ -249,19 +296,22 @@ func (c *Class) MethodID(vm *VM, name, sig string, static bool) *Method {
 // FieldID interns a field by name + type descriptor (e.g. "Ljava/lang/String;").
 func (c *Class) FieldID(vm *VM, name, sig string, static bool) *Field {
 	key := name + ":" + sig
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
 	if f, ok := c.fields[key]; ok {
+		if static {
+			f.Static = true
+		}
 		return f
 	}
-	vm.mu.Lock()
 	id := vm.nextID
 	vm.nextID++
-	vm.mu.Unlock()
 	f := &Field{ID: id, Name: name, Sig: sig, Static: static}
 	c.fields[key] = f
 	return f
 }
 
-// Methods returns the class's registered methods (e.g. after LoadDex).
+// Methods returns the class's registered methods.
 func (c *Class) Methods() []*Method {
 	out := make([]*Method, 0, len(c.methods))
 	for _, m := range c.methods {
@@ -287,7 +337,7 @@ func (vm *VM) LookupClass(name string) (*Class, bool) {
 	return c, ok
 }
 
-// Classes returns every registered class (e.g. all classes loaded from a DEX).
+// Classes returns every registered class.
 func (vm *VM) Classes() []*Class {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
@@ -300,12 +350,36 @@ func (vm *VM) Classes() []*Class {
 
 func (c *Class) String() string { return c.Name }
 
-// Helpers to build common boxed values, matching the host app's usage.
+// Helpers to build common boxed values.
 func NewString(vm *VM, s string) Ref {
 	return vm.NewObject(vm.ResolveClass("java/lang/String"), s)
 }
 func NewByteArray(vm *VM, b []byte) Ref {
 	return vm.NewObject(vm.ResolveClass("[B"), b)
+}
+func NewBooleanArray(vm *VM, a []bool) Ref {
+	return vm.NewObject(vm.ResolveClass("[Z"), a)
+}
+func NewCharArray(vm *VM, a []uint16) Ref {
+	return vm.NewObject(vm.ResolveClass("[C"), a)
+}
+func NewShortArray(vm *VM, a []int16) Ref {
+	return vm.NewObject(vm.ResolveClass("[S"), a)
+}
+func NewIntArray(vm *VM, a []int32) Ref {
+	return vm.NewObject(vm.ResolveClass("[I"), a)
+}
+func NewLongArray(vm *VM, a []int64) Ref {
+	return vm.NewObject(vm.ResolveClass("[J"), a)
+}
+func NewFloatArray(vm *VM, a []float32) Ref {
+	return vm.NewObject(vm.ResolveClass("[F"), a)
+}
+func NewDoubleArray(vm *VM, a []float64) Ref {
+	return vm.NewObject(vm.ResolveClass("[D"), a)
+}
+func NewDirectByteBuffer(vm *VM, addr uint64, capacity int64) Ref {
+	return vm.NewObject(vm.ResolveClass("java/nio/DirectByteBuffer"), DirectBuffer{Addr: addr, Capacity: capacity})
 }
 func NewLong(vm *VM, v int64) Ref {
 	return vm.NewObject(vm.ResolveClass("java/lang/Long"), v)
@@ -313,9 +387,11 @@ func NewLong(vm *VM, v int64) Ref {
 func NewInteger(vm *VM, v int32) Ref {
 	return vm.NewObject(vm.ResolveClass("java/lang/Integer"), v)
 }
+func NewBoolean(vm *VM, v bool) Ref {
+	return vm.NewObject(vm.ResolveClass("java/lang/Boolean"), v)
+}
 
-// MethodSig formats the "class->method(sig)" key the way unidbg dispatches and
-// the host app's switch statements expect.
+// MethodSig formats the "class->method(sig)" key the way unidbg dispatches.
 func MethodSig(cls *Class, nameSig string) string {
 	return fmt.Sprintf("%s->%s", cls.Name, nameSig)
 }

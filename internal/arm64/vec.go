@@ -24,6 +24,9 @@ func sxLane(v uint64, esize int) int64 { return int64(sext(v, uint(esize)*8)) }
 // ---- dispatcher ------------------------------------------------------------
 
 func decodeSIMDFP(in *inst, raw uint32) {
+	if decodeCrypto(in, raw) {
+		return
+	}
 	switch {
 	// scalar floating point
 	case raw&0x5f200000 == 0x1e200000: // FP (register) group
@@ -495,6 +498,19 @@ func opSimdPairwise(c *CPU, i *inst) {
 
 func decodeSIMD3Diff(in *inst, raw uint32) {
 	u, size, opcode := (raw>>29)&1, (raw>>22)&3, (raw>>12)&15
+	if u == 0 && opcode == 0b1110 { // PMULL / PMULL2 (8-bit and FEAT_PMULL 64-bit)
+		if size != 0 && size != 3 {
+			return
+		}
+		in.rd, in.rn, in.rm = uint8(raw&31), uint8((raw>>5)&31), uint8((raw>>16)&31)
+		in.sh = uint8((raw >> 30) & 1)
+		if size == 3 {
+			in.fn = opSimdPmull64
+		} else {
+			in.fn = opSimdPmull8
+		}
+		return
+	}
 	if size == 3 {
 		return
 	}

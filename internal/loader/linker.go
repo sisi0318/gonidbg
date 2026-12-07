@@ -20,12 +20,17 @@ type Resolver func(name string, weak bool) (addr uint64, ok bool)
 // performs all dynamic relocations. After this the module's code/data is live
 // in guest memory; init_array still needs to be executed by the caller.
 //
-// Only the 4 relocation types this target actually uses are handled (verified
-// via cmd/loadplan): RELATIVE, GLOB_DAT, JUMP_SLOT, ABS64.
+// Apply maps the image's PT_LOAD segments into the backend at `base` and
+// performs all dynamic relocations. After this the module's code/data is live
+// in guest memory; init_array still needs to be executed by the caller.
 func (img *Image) Apply(be emu.Backend, base uint64, resolve Resolver) error {
-	raw, err := os.ReadFile(img.Path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", img.Path, err)
+	raw := img.raw
+	if len(raw) == 0 {
+		var err error
+		raw, err = os.ReadFile(img.Path)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", img.Path, err)
+		}
 	}
 
 	// 1. Map segments writable, copy file contents (MemSz>FileSz => .bss zeroed
@@ -37,6 +42,9 @@ func (img *Image) Apply(be emu.Backend, base uint64, resolve Resolver) error {
 			return fmt.Errorf("map seg @0x%x: %w", va, err)
 		}
 		if s.FileSz > 0 {
+			if s.Off+s.FileSz > uint64(len(raw)) {
+				return fmt.Errorf("segment @0x%x exceeds file size", s.Vaddr)
+			}
 			if err := be.MemWrite(base+s.Vaddr, raw[s.Off:s.Off+s.FileSz]); err != nil {
 				return fmt.Errorf("write seg @0x%x: %w", base+s.Vaddr, err)
 			}
@@ -44,14 +52,17 @@ func (img *Image) Apply(be emu.Backend, base uint64, resolve Resolver) error {
 	}
 
 	// 2. Relocations.
+	const staticTLSBias = 0x2000 // clear of bionic TLS slots + pthread_internal_t
 	for _, r := range img.Relocs {
 		target := base + r.Offset
 		switch r.Type {
+		case elf.R_AARCH64_NONE:
+			continue
 		case elf.R_AARCH64_RELATIVE:
 			if err := put64(be, target, base+uint64(r.Addend)); err != nil {
 				return err
 			}
-		case elf.R_AARCH64_GLOB_DAT, elf.R_AARCH64_JUMP_SLOT:
+		case elf.R_AARCH64_GLOB_DAT, elf.R_AARCH64_JUMP_SLOT, elf.R_AARCH64_ABS64:
 			val, err := img.symValue(r.Sym, base, resolve)
 			if err != nil {
 				return err
@@ -59,12 +70,49 @@ func (img *Image) Apply(be emu.Backend, base uint64, resolve Resolver) error {
 			if err := put64(be, target, val+uint64(r.Addend)); err != nil {
 				return err
 			}
-		case elf.R_AARCH64_ABS64:
+		case elf.R_AARCH64_ABS32:
 			val, err := img.symValue(r.Sym, base, resolve)
 			if err != nil {
 				return err
 			}
-			if err := put64(be, target, val+uint64(r.Addend)); err != nil {
+			if err := put32(be, target, uint32(val+uint64(r.Addend))); err != nil {
+				return err
+			}
+		case elf.R_AARCH64_PREL32:
+			val, err := img.symValue(r.Sym, base, resolve)
+			if err != nil {
+				return err
+			}
+			if err := put32(be, target, uint32(val+uint64(r.Addend)-target)); err != nil {
+				return err
+			}
+		case elf.R_AARCH64_PREL64:
+			val, err := img.symValue(r.Sym, base, resolve)
+			if err != nil {
+				return err
+			}
+			if err := put64(be, target, val+uint64(r.Addend)-target); err != nil {
+				return err
+			}
+		case elf.R_AARCH64_COPY:
+			if int(r.Sym) < len(img.Syms) {
+				s := img.Syms[r.Sym]
+				if s.Size > 0 && resolve != nil {
+					if src, ok := resolve(s.Name, s.Bind == elf.STB_WEAK); ok && src != 0 {
+						if data, err := be.MemRead(src, s.Size); err == nil {
+							if err := be.MemWrite(target, data); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+		case elf.R_AARCH64_TLS_TPREL64:
+			var symOff uint64
+			if int(r.Sym) < len(img.Syms) {
+				symOff = img.Syms[r.Sym].Value
+			}
+			if err := put64(be, target, staticTLSBias+symOff+uint64(r.Addend)); err != nil {
 				return err
 			}
 		default:
@@ -116,6 +164,12 @@ func (img *Image) symValue(sym uint32, base uint64, resolve Resolver) (uint64, e
 func put64(be emu.Backend, addr, val uint64) error {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], val)
+	return be.MemWrite(addr, b[:])
+}
+
+func put32(be emu.Backend, addr uint64, val uint32) error {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], val)
 	return be.MemWrite(addr, b[:])
 }
 
