@@ -41,3 +41,5 @@ config.json
 *.pkl
 assets.zip
 dy-server
+doubao-sign
+*.zip
