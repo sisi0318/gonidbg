@@ -62,6 +62,11 @@ type CPU struct {
 	stopReq   atomic.Bool
 	codeHooks []*codeHook
 	intrHooks []*intrHook
+	// fetchHooked says whether any code hook's range touches the page being
+	// executed (Mem.fetchVPN). It is worked out in fetch, once per page change,
+	// so instructions on pages no hook covers skip the hook machinery entirely:
+	// without it a single hook anywhere halved the speed of everything.
+	fetchHooked bool
 }
 
 // Context is a snapshot of the architectural register state.
@@ -183,7 +188,8 @@ func (c *CPU) Release() {
 func (c *CPU) AddCodeHook(begin, end uint64, fn func(addr uint64, size uint32)) func() {
 	h := &codeHook{begin, end, fn}
 	c.codeHooks = append(c.codeHooks, h)
-	c.batchEnd = 0 // break out of any active unhooked fast batch immediately
+	c.batchEnd = 0         // break out of any active unhooked fast batch immediately
+	c.Mem.fetchVPN = noVPN // and have fetch work out fetchHooked again
 	return func() {
 		out := make([]*codeHook, 0, len(c.codeHooks))
 		for _, x := range c.codeHooks {
@@ -192,7 +198,20 @@ func (c *CPU) AddCodeHook(begin, end uint64, fn func(addr uint64, size uint32)) 
 			}
 		}
 		c.codeHooks = out
+		c.Mem.fetchVPN = noVPN
 	}
+}
+
+// pageHooked reports whether a code hook covers any address on page vpn.
+func (c *CPU) pageHooked(vpn uint64) bool {
+	lo := vpn << PageBits
+	hi := lo | pageMask
+	for _, h := range c.codeHooks {
+		if h.begin > h.end || (h.begin <= hi && h.end >= lo) {
+			return true
+		}
+	}
+	return false
 }
 
 // AddInterruptHook calls fn for every exception: SVC (ExcpSWI, PC already
@@ -304,7 +323,7 @@ func (c *CPU) Run(until, count uint64) (err error) {
 					}
 					c.fetch(pc)
 				}
-				if len(c.codeHooks) != 0 {
+				if c.fetchHooked {
 					c.callCodeHooks(pc)
 					if c.stopReq.Load() {
 						return nil
@@ -343,6 +362,7 @@ func (c *CPU) callCodeHooks(pc uint64) {
 func (c *CPU) fetch(pc uint64) {
 	m := &c.Mem
 	vpn := pc >> PageBits
+	c.fetchHooked = len(c.codeHooks) != 0 && c.pageHooked(vpn)
 	if e := &m.ctlb[vpn&ctlbMask]; e.vpn == vpn {
 		m.fetchVPN, m.fetchCode = vpn, e.code
 		return
