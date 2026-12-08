@@ -55,7 +55,13 @@ type outBuffer struct {
 	size  uint64
 }
 
-func main() {
+// main only exits; the work is in run so that its deferred cleanup — closing
+// the emulator, and above all flushing the instruction trace — happens on the
+// failure paths too. Calling os.Exit from inside skipped it, which left -trace
+// with an empty file exactly when the traced call had failed.
+func main() { os.Exit(run()) }
+
+func run() int {
 	engine := flag.String("engine", "", "CPU engine: interp | unicorn | dynarmic (default: auto / $GONIDBG_ENGINE)")
 	assets := flag.String("assets", "", "android sdk23 asset root (auto-located if empty)")
 	dexPath := flag.String("dex", "", "optional classes.dex or .apk/.zip for JNI metadata resolution")
@@ -90,7 +96,7 @@ func main() {
 	args := flag.Args()
 	if len(args) < 1 || (!*infoOnly && len(args) < 2) {
 		flag.Usage()
-		os.Exit(2)
+		return 2
 	}
 	soPath := args[0]
 
@@ -127,46 +133,46 @@ func main() {
 	bootDur := time.Since(t0)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "boot:", err)
-		os.Exit(1)
+		return 1
 	}
 	defer e.Close()
 	fmt.Printf("engine=%s  loaded=%s  (boot %s)\n", e.Engine(), soPath, bootDur.Round(time.Microsecond))
 
 	if *infoOnly {
 		printInfo(e)
-		return
+		return 0
 	}
 
 	targetSpec := args[1]
 	targetAddr, err := resolveTarget(e, targetSpec)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "target:", err)
-		os.Exit(2)
+		return 2
 	}
 
 	if *disasmN > 0 {
 		insns, derr := e.Disasm(targetAddr, *disasmN)
 		if derr != nil {
 			fmt.Fprintln(os.Stderr, "disasm:", derr)
-			os.Exit(1)
+			return 1
 		}
 		for _, in := range insns {
 			fmt.Printf("  0x%08x  %-30s  %08x  %s\n", in.Addr, in.Symbol, in.Raw, in.Text)
 		}
 		if *noCall {
-			return
+			return 0
 		}
 	}
 
 	callArgs, outBufs, err := prepareArgs(e, args[2:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		return 2
 	}
 
 	if *benchN > 0 {
 		runBench(e, targetSpec, targetAddr, args[2:], *benchN, bootDur)
-		return
+		return 0
 	}
 
 	if *tracePath != "" {
@@ -178,7 +184,7 @@ func main() {
 			tf, err = os.Create(*tracePath)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "trace file:", err)
-				os.Exit(1)
+				return 1
 			}
 			defer tf.Close()
 			tw = tf
@@ -189,7 +195,7 @@ func main() {
 		})
 		if terr != nil {
 			fmt.Fprintln(os.Stderr, "trace:", terr)
-			os.Exit(1)
+			return 1
 		}
 		defer stopTrace()
 	}
@@ -198,7 +204,7 @@ func main() {
 		dbg, derr := e.NewDebugger()
 		if derr != nil {
 			fmt.Fprintln(os.Stderr, "debug:", derr)
-			os.Exit(1)
+			return 1
 		}
 		defer dbg.Detach()
 		dbg.Break(targetAddr)
@@ -207,7 +213,7 @@ func main() {
 	ret, err := e.CallFunc(targetAddr, callArgs...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "call:", err)
-		os.Exit(1)
+		return 1
 	}
 	fmt.Printf("%s(%v) = %d  (0x%x)\n", targetSpec, callArgs, int64(ret), ret)
 
@@ -222,6 +228,7 @@ func main() {
 	for _, ob := range outBufs {
 		dumpGuestBytes(e, ob.label, ob.addr, ob.size)
 	}
+	return 0
 }
 
 func resolveTarget(e *emulator.Emulator, spec string) (uint64, error) {
