@@ -29,16 +29,17 @@ import (
 )
 
 const (
-	dCode = 0x10000 // code page
+	dCode = 0x10000 // preamble + postamble code page (never modified after setup)
+	dTest = 0x12000 // dedicated code page for the instruction under test
 	dData = 0x40000 // compared window (16 KiB)
 	dAux  = 0x50000 // init block + vector dump, never compared
 
 	dWindow = 0x4000         // bytes of dData compared after each case
 	dPtr    = dData + 0x2000 // pointer registers aim here: the window's middle
 
-	dTest = dCode + 0x100 // the instruction under test
-	dPost = dCode + 0x200 // vector dump postamble
-	dEnd  = dCode + 0x240
+	dPreEnd = dCode + 0x100 // end of preamble
+	dPost   = dCode + 0x200 // vector dump postamble
+	dEnd    = dCode + 0x240
 
 	dInit = dAux         // 32 x 16 B vector init, then 31 x 8 B X init
 	dXoff = 512          // X init offset inside the init block
@@ -95,9 +96,14 @@ func newDiffEngine(t *testing.T, name string) *diffEngine {
 		t.Fatalf("engine %s: %v", name, err)
 	}
 	// Read+execute only: a stray store from the instruction under test would
-	// otherwise corrupt the preamble and wreck every later case.
+	// otherwise corrupt the preamble and wreck every later case. Keeping dTest
+	// on its own page prevents per-case MemWrite(dTest) from invalidating the
+	// JIT/decoded blocks for the 64-instruction preamble and postamble on dCode.
 	if err := b.MemMap(dCode, 0x1000, ProtRead|ProtExec); err != nil {
 		t.Fatalf("%s: map code: %v", name, err)
+	}
+	if err := b.MemMap(dTest, 0x1000, ProtRead|ProtExec); err != nil {
+		t.Fatalf("%s: map test page: %v", name, err)
 	}
 	if err := b.MemMap(dData, dWindow, ProtRead|ProtWrite); err != nil {
 		t.Fatalf("%s: map data: %v", name, err)
@@ -105,12 +111,15 @@ func newDiffEngine(t *testing.T, name string) *diffEngine {
 	if err := b.MemMap(dAux, 0x1000, ProtRead|ProtWrite); err != nil {
 		t.Fatalf("%s: map aux: %v", name, err)
 	}
-	// NOP-fill the page first: Start(dCode, dTest) runs until PC reaches dTest,
-	// so the gap between the end of the preamble and the test slot has to be
-	// executable padding rather than the zero word (an undefined instruction).
+	// NOP-fill both executable pages first: Start(dCode, dPreEnd) runs until PC
+	// reaches dPreEnd, so the gap after the preamble has to be executable
+	// padding rather than the zero word (an undefined instruction).
 	code := make([]byte, 0x1000)
 	for i := 0; i < len(code); i += 4 {
 		binary.LittleEndian.PutUint32(code[i:], 0xd503201f) // NOP
+	}
+	if err := b.MemWrite(dTest, code); err != nil {
+		t.Fatalf("%s: init test page: %v", name, err)
 	}
 	for i := 0; i < nPre; i++ {
 		binary.LittleEndian.PutUint32(code[4*i:], diffPrePost[i])
@@ -134,13 +143,13 @@ func newDiffEngine(t *testing.T, name string) *diffEngine {
 
 var zeroWindow = make([]byte, dWindow)
 
-// run executes one instruction from state st and reports what changed.
-func (e *diffEngine) run(st *diffState, insn uint32) (*result, error) {
+// setup loads state st into the CPU and writes insn at dTest.
+func (e *diffEngine) setup(st *diffState, insn uint32) error {
 	b := e.b
 	// The whole aux page is rewritten, not just the init block: a literal load
 	// in the instruction under test can read the vector dump area, whose
 	// contents would otherwise depend on the previous case.
-	init := make([]byte, 0x1000)
+	var init [0x1000]byte
 	for i, v := range st.v {
 		binary.LittleEndian.PutUint64(init[16*i:], v[0])
 		binary.LittleEndian.PutUint64(init[16*i+8:], v[1])
@@ -152,18 +161,27 @@ func (e *diffEngine) run(st *diffState, insn uint32) (*result, error) {
 	binary.LittleEndian.PutUint32(ib[:], insn)
 	for _, op := range []func() error{
 		func() error { return b.MemWrite(dTest, ib[:]) },
-		func() error { return b.MemWrite(dInit, init) },
+		func() error { return b.MemWrite(dInit, init[:]) },
 		func() error { return b.MemWrite(dData, zeroWindow) },
 		func() error { return b.RegWrite(RegX0, dInit) },
-		func() error { return b.Start(dCode, dTest) }, // preamble
+		func() error { return b.Start(dCode, dPreEnd) }, // preamble
 		func() error { return b.RegWrite(RegSP, st.sp) },
 		func() error { return b.RegWrite(RegNZCV, uint64(st.nzcv)) },
 		func() error { return b.RegWrite(RegTPIDR_EL0, st.tpidr) },
 	} {
 		if err := op(); err != nil {
-			return nil, fmt.Errorf("%s: setup: %w", e.name, err)
+			return fmt.Errorf("%s: setup: %w", e.name, err)
 		}
 	}
+	return nil
+}
+
+// run executes one instruction from state st and reports what changed.
+func (e *diffEngine) run(st *diffState, insn uint32) (*result, error) {
+	if err := e.setup(st, insn); err != nil {
+		return nil, err
+	}
+	b := e.b
 
 	res := &result{}
 	res.failed = b.StartCount(dTest, 0, 1) != nil
@@ -491,12 +509,7 @@ func TestCoverageGap(t *testing.T) {
 
 		// Set up the same state the differential test uses, so a rejection is
 		// about the encoding and not about registers pointing somewhere odd.
-		if _, err := ref.run(st, 0xd503201f); err != nil { // nop, to reset
-			t.Fatal(err)
-		}
-		var ib [4]byte
-		binary.LittleEndian.PutUint32(ib[:], insn)
-		if err := ref.b.MemWrite(dTest, ib[:]); err != nil {
+		if err := ref.setup(st, insn); err != nil {
 			t.Fatal(err)
 		}
 		sawIntr, lastIntno = false, 0
@@ -559,4 +572,89 @@ func family(raw uint32) string {
 		return "SIMD / floating point"
 	}
 	return "other"
+}
+
+// TestStartCountHookOrder verifies that persistent counted execution on Unicorn
+// matches the interpreter across self-loops, code overwrites, and code hooks
+// installed both before and after the first StartCount call.
+func TestStartCountHookOrder(t *testing.T) {
+	for _, name := range []string{"unicorn", "interp"} {
+		t.Run(name, func(t *testing.T) {
+			b, err := NewNamed(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+
+			const base = 0x30000
+			if err := b.MemMap(base, 0x1000, ProtRead|ProtExec); err != nil {
+				t.Fatal(err)
+			}
+			// 4x `add x0, x0, #1` (0x91000400) followed by `b .` (0x14000000).
+			var prog [20]byte
+			for i := 0; i < 4; i++ {
+				binary.LittleEndian.PutUint32(prog[4*i:], 0x91000400)
+			}
+			binary.LittleEndian.PutUint32(prog[16:], 0x14000000)
+			if err := b.MemWrite(base, prog[:]); err != nil {
+				t.Fatal(err)
+			}
+
+			preHits := 0
+			h1, err := b.HookCode(base, base+0x20, func(_ Backend, _ uint64, _ uint32) {
+				preHits++
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := b.RegWrite(RegX0, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.StartCount(base, 0, 3); err != nil {
+				t.Fatal(err)
+			}
+			x0, _ := b.RegRead(RegX0)
+			pc, _ := b.RegRead(RegPC)
+			if x0 != 3 || pc != base+12 || preHits != 3 {
+				t.Fatalf("after count=3: x0=%d pc=%#x preHits=%d, want 3, %#x, 3", x0, pc, preHits, base+12)
+			}
+
+			postHits := 0
+			h2, err := b.HookCode(base, base+0x20, func(_ Backend, _ uint64, _ uint32) {
+				postHits++
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 2 instructions on `b .`: hooks before and after count_hook must
+			// each fire exactly twice and never on the 3rd iteration.
+			preHits, postHits = 0, 0
+			if err := b.StartCount(base+16, 0, 2); err != nil {
+				t.Fatal(err)
+			}
+			pc, _ = b.RegRead(RegPC)
+			if pc != base+16 || preHits != 2 || postHits != 2 {
+				t.Fatalf("self-loop count=2: pc=%#x pre=%d post=%d, want %#x, 2, 2", pc, preHits, postHits, base+16)
+			}
+
+			_ = h1.Remove()
+			_ = h2.Remove()
+
+			// Overwrite base with `add x0, x0, #7` (0x91001c00) without manual
+			// FlushCache() and confirm the updated instruction executes.
+			var patch [4]byte
+			binary.LittleEndian.PutUint32(patch[:], 0x91001c00)
+			if err := b.MemWrite(base, patch[:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Start(base, base+4); err != nil {
+				t.Fatal(err)
+			}
+			if x0, _ = b.RegRead(RegX0); x0 != 10 {
+				t.Fatalf("after code overwrite: x0=%d, want 10", x0)
+			}
+		})
+	}
 }

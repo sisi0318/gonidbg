@@ -88,9 +88,13 @@ extern void goCodeHook(uint64_t cbid, uint64_t addr, uint32_t size);
 extern void goIntrHook(uint64_t cbid, uint32_t intno);
 extern int  goMemHook(uint64_t cbid, int type, uint64_t addr, int size, int64_t value);
 
-static void code_tramp(uc_engine *uc, uint64_t addr, uint32_t size, void *user){
-	(void)uc; goCodeHook((uint64_t)(uintptr_t)user, addr, size);
-}
+typedef struct ucs_cb {
+	ucs_engine    *e;
+	uint64_t       cbid;
+	uc_hook        hh;
+	int            after_count;
+	struct ucs_cb *next;
+} ucs_cb;
 static void intr_tramp(uc_engine *uc, uint32_t intno, void *user){
 	(void)uc; goIntrHook((uint64_t)(uintptr_t)user, intno);
 }
@@ -147,6 +151,17 @@ typedef struct {
 struct ucs_engine {
 	uc_engine *uc;
 	uc_err open_err;
+	// Persistent instruction-budget hook for StartCount (count > 0).
+	// Passing count > 0 directly to uc_emu_start causes libunicorn to add and
+	// delete an internal UC_HOOK_CODE and call tb_flush() on every call —
+	// ~90 ms per call on Unicorn 2.0.1's 2 GiB TCG buffer. Keeping one dormant
+	// hook registered after the first counted run avoids every subsequent flush.
+	uc_hook count_hook;
+	size_t  count_cur;
+	size_t  count_limit;
+	int     count_stop;
+	int     in_run;
+	ucs_cb *cbs;
 #if defined(_WIN32)
 	HANDLE thread; DWORD tid;
 	HANDLE ready, done, inited;
@@ -154,6 +169,42 @@ struct ucs_engine {
 	ucs_cmd *cur;
 #endif
 };
+
+static void count_tramp(uc_engine *uc, uint64_t addr, uint32_t size, void *user){
+	(void)addr; (void)size;
+	ucs_engine *e = (ucs_engine *)user;
+	if (!e->count_limit) return;
+	e->count_cur++;
+	if (e->count_cur > e->count_limit) {
+		e->count_stop = 1;
+		P_stop(uc);
+	}
+}
+
+static void code_tramp(uc_engine *uc, uint64_t addr, uint32_t size, void *user){
+	ucs_cb *cb = (ucs_cb *)user;
+	ucs_engine *e = cb->e;
+	if (e->count_limit) {
+		if (cb->after_count) {
+			if (e->count_stop) return;
+		} else if (e->count_stop || e->count_cur >= e->count_limit) {
+			e->count_stop = 1;
+			P_stop(uc);
+			return;
+		}
+	}
+	goCodeHook(cb->cbid, addr, size);
+}
+
+static void free_cbs(ucs_engine *e){
+	ucs_cb *p = e->cbs;
+	e->cbs = NULL;
+	while (p) {
+		ucs_cb *n = p->next;
+		free(p);
+		p = n;
+	}
+}
 
 // Execute one command on the engine (runs on the engine thread, or directly on
 // Linux / when already on the engine thread).
@@ -166,16 +217,71 @@ static void ucs_dispatch(ucs_engine *e, ucs_cmd *c){
 	case OP_MAP:      c->ret = P_map(uc, c->a0, (size_t)c->a1, (uint32_t)c->a2); break;
 	case OP_UNMAP:    c->ret = P_unmap(uc, c->a0, (size_t)c->a1); break;
 	case OP_PROTECT:  c->ret = P_prot(uc, c->a0, (size_t)c->a1, (uint32_t)c->a2); break;
-	case OP_WRITE:    c->ret = P_mw(uc, c->a0, c->cptr, (size_t)c->a1); break;
+	case OP_WRITE:
+		c->ret = P_mw(uc, c->a0, c->cptr, (size_t)c->a1);
+		if (c->ret == UC_ERR_OK && P_ctl && c->a1 > 0 && !e->in_run) {
+			P_ctl(uc, UC_CTL_WRITE(UC_CTL_TB_REMOVE_CACHE, 2), (uint64_t)c->a0, (uint64_t)(c->a0 + c->a1));
+		}
+		break;
 	case OP_READ:     c->ret = P_mr(uc, c->a0, c->ptr, (size_t)c->a1); break;
-	case OP_START:    c->ret = P_start(uc, c->a0, c->a1, c->a2, (size_t)c->a3); break;
+	case OP_START: {
+		size_t cnt = (size_t)c->a3;
+		size_t prev_cur = e->count_cur, prev_lim = e->count_limit;
+		int prev_stop = e->count_stop;
+		if (cnt > 0) {
+			if (!e->count_hook) {
+				uc_err he = P_hadd(uc, &e->count_hook, UC_HOOK_CODE, (void*)count_tramp, e, (uint64_t)1, (uint64_t)0);
+				if (he != UC_ERR_OK) { c->ret = he; break; }
+			}
+			e->count_cur = 0;
+			e->count_limit = cnt;
+			e->count_stop = 0;
+		} else {
+			e->count_limit = 0;
+			e->count_stop = 0;
+		}
+		e->in_run++;
+		c->ret = P_start(uc, c->a0, c->a1, c->a2, 0);
+		e->in_run--;
+		e->count_cur = prev_cur;
+		e->count_limit = prev_lim;
+		e->count_stop = prev_stop;
+		break;
+	}
 	case OP_STOP:     c->ret = P_stop(uc); break;
-	case OP_HOOKCODE: c->ret = P_hadd(uc,&hh,UC_HOOK_CODE,(void*)code_tramp,(void*)(uintptr_t)c->cbid,c->a0,c->a1); c->rval=(uint64_t)hh; break;
+	case OP_HOOKCODE: {
+		ucs_cb *cb = (ucs_cb*)malloc(sizeof(*cb));
+		if (!cb) { c->ret = UC_ERR_NOMEM; break; }
+		cb->e = e;
+		cb->cbid = c->cbid;
+		cb->after_count = (e->count_hook != 0);
+		c->ret = P_hadd(uc, &hh, UC_HOOK_CODE, (void*)code_tramp, cb, c->a0, c->a1);
+		if (c->ret != UC_ERR_OK) { free(cb); break; }
+		cb->hh = hh;
+		cb->next = e->cbs;
+		e->cbs = cb;
+		c->rval = (uint64_t)hh;
+		break;
+	}
 	case OP_HOOKINTR: c->ret = P_hadd(uc,&hh,UC_HOOK_INTR,(void*)intr_tramp,(void*)(uintptr_t)c->cbid,(uint64_t)1,(uint64_t)0); c->rval=(uint64_t)hh; break;
 	case OP_HOOKMEM:  c->ret = P_hadd(uc,&hh,UC_HOOK_MEM_UNMAPPED|UC_HOOK_MEM_PROT,(void*)mem_tramp,(void*)(uintptr_t)c->cbid,(uint64_t)1,(uint64_t)0); c->rval=(uint64_t)hh; break;
 	case OP_HOOKMEMRD: c->ret = P_hadd(uc,&hh,UC_HOOK_MEM_READ,(void*)mem_read_tramp,(void*)(uintptr_t)c->cbid,c->a0,c->a1); c->rval=(uint64_t)hh; break;
 	case OP_HOOKMEMWR: c->ret = P_hadd(uc,&hh,UC_HOOK_MEM_WRITE,(void*)mem_read_tramp,(void*)(uintptr_t)c->cbid,c->a0,c->a1); c->rval=(uint64_t)hh; break;
-	case OP_HOOKDEL:  c->ret = P_hdel(uc, (uc_hook)c->a0); break;
+	case OP_HOOKDEL: {
+		uc_hook target = (uc_hook)c->a0;
+		c->ret = P_hdel(uc, target);
+		ucs_cb **pp = &e->cbs;
+		while (*pp) {
+			if ((*pp)->hh == target) {
+				ucs_cb *dead = *pp;
+				*pp = dead->next;
+				free(dead);
+				break;
+			}
+			pp = &(*pp)->next;
+		}
+		break;
+	}
 	case OP_FLUSH:    c->ret = P_ctl ? P_ctl(uc, UC_CTL_WRITE(UC_CTL_TB_FLUSH, 0)) : UC_ERR_OK; break;
 	case OP_CTXALLOC: {
 		uc_context *ctx = NULL;
@@ -221,7 +327,9 @@ static void ucs_dispatch(ucs_engine *e, ucs_cmd *c){
 			rr = P_rw(uc, UC_ARM64_REG_X30, &lr);
 		}
 		if (rr == UC_ERR_OK) {
+			e->in_run++;
 			rr = P_start(uc, c->a0, c->a1, 0, 0);
+			e->in_run--;
 		}
 		uint64_t x0 = 0, pc = 0;
 		P_rr(uc, UC_ARM64_REG_X0, &x0);
@@ -290,6 +398,7 @@ void ucs_free(ucs_engine *e){
 	if (e->done) CloseHandle(e->done);
 	if (e->inited) CloseHandle(e->inited);
 	DeleteCriticalSection(&e->lock);
+	free_cbs(e);
 	free(e);
 }
 
@@ -309,6 +418,7 @@ ucs_engine *ucs_new(uc_err *err){
 void ucs_free(ucs_engine *e){
 	if (!e) return;
 	if (e->uc) P_close(e->uc);
+	free_cbs(e);
 	free(e);
 }
 #endif

@@ -414,6 +414,10 @@ func (b *unicornBackend) RestoreContext(ctx CPUContext) error {
 }
 
 func (b *unicornBackend) FlushCache() error {
+	if b.depth.Load() != 0 {
+		b.pendingFlush.Store(true)
+		return nil
+	}
 	if e := C.ucs_flush_tb(b.e); e != C.UC_ERR_OK {
 		return ucErr("flush_tb", e)
 	}
