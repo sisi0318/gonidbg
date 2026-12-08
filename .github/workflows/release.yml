@@ -27,10 +27,11 @@ jobs:
   linux-static:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.24"
+          cache: false
 
       - name: Install zig
         run: |
@@ -53,7 +54,7 @@ jobs:
       # tree is not needed afterwards.
       - name: Cache dynarmic static libs
         id: dyncache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/dynvendor-musl
           key: dynarmic-musl-${{ hashFiles('build-dynarmic.sh') }}-v1
@@ -77,7 +78,7 @@ jobs:
           ./bin/gonidbg -engine dynarmic examples/native/native.so fib 20 | grep -q 6765
           ./bin/gonidbg -engine interp   examples/native/native.so fib 20 | grep -q 6765
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gonidbg-linux-amd64-static
           path: |
@@ -86,7 +87,7 @@ jobs:
 
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             bin/gonidbg
