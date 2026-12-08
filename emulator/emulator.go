@@ -101,6 +101,10 @@ type Config struct {
 	// RandSeed, if non-zero, pins getrandom to a ChaCha8 stream seeded with it
 	// instead of host entropy. Leave zero for real randomness.
 	RandSeed int64
+	// MaxSyscalls bounds how many Linux syscalls one guest call may make before
+	// it is stopped as a runaway. Zero means the default (200000); negative
+	// means no limit.
+	MaxSyscalls int
 	// CallTimeout, if positive, is the longest a top-level guest call (CallFunc,
 	// CallSymbol, CallNative*, an initializer, JNI_OnLoad) may run before
 	// emulation is stopped and the call fails with ErrCallTimeout. Zero means no
@@ -209,6 +213,9 @@ type Emulator struct {
 	// leaseCtx bounds every call on a Pool worker to the context it was
 	// acquired with. nil outside a lease.
 	leaseCtx context.Context
+	// stopNote says why the emulator itself stopped the running call (a trap
+	// instruction, the syscall budget); it ends up in that call's error.
+	stopNote string
 	// topSP is the stack pointer top-level calls start from, read lazily and
 	// reused while topSPValid (a call that returns leaves SP where it found
 	// it). A call that fails is rewound to it. Anything that moves SP outside a
@@ -859,6 +866,29 @@ func (e *Emulator) isGuestSyscall(pc uint64) bool {
 	return ok && isSVCInsn(prev)
 }
 
+// defaultMaxSyscalls is the per-call syscall budget when Config.MaxSyscalls is 0.
+const defaultMaxSyscalls = 200000
+
+func (e *Emulator) syscallLimit() int {
+	switch n := e.cfg.MaxSyscalls; {
+	case n == 0:
+		return defaultMaxSyscalls
+	case n < 0:
+		return 0
+	default:
+		return n
+	}
+}
+
+// logf reports why the emulator is about to stop a call. The reason also goes
+// into the error the call returns, so it is only printed in verbose mode — a
+// library has no business writing to its host's stdout unasked.
+func (e *Emulator) logf(format string, args ...any) {
+	if e.cfg.Verbose {
+		fmt.Fprintln(os.Stderr, fmt.Sprintf(format, args...))
+	}
+}
+
 // onInterrupt handles SVC: a stub call (replaced fn, JNI slot, host fn, or
 // unresolved import) or a real Linux syscall.
 func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
@@ -892,7 +922,8 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 	}
 	if !e.isGuestSyscall(pc) {
 		insn, _ := e.insnAt(pc)
-		fmt.Printf("[cpu] non-syscall exception at pc=0x%x (insn=%#08x intno=%d) %s — stopping\n",
+		e.stopNote = fmt.Sprintf("non-syscall exception %d (insn %#08x)", intno, insn)
+		e.logf("[cpu] non-syscall exception at pc=0x%x (insn=%#08x intno=%d) %s — stopping",
 			pc, insn, intno, e.NearestSym(pc))
 		_ = b.Stop()
 		return
@@ -901,8 +932,9 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 		return
 	}
 	e.scCount++
-	if e.scCount > 200000 {
-		fmt.Println("[guard] runaway syscalls — stopping emulation")
+	if limit := e.syscallLimit(); limit > 0 && e.scCount > limit {
+		e.stopNote = fmt.Sprintf("more than %d syscalls in one call (Config.MaxSyscalls)", limit)
+		e.logf("[guard] runaway syscalls — stopping emulation")
 		_ = b.Stop()
 		return
 	}
@@ -1086,6 +1118,7 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 		regArgs = regArgs[:8]
 	}
 	e.scCount = 0
+	e.stopNote = ""
 	x0, pc, err := e.runGuest(addr, regArgs)
 	if err != nil {
 		return 0, fmt.Errorf("emu_start @0x%x: %w", addr, err)
@@ -1093,6 +1126,9 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 	if pc != sentinel {
 		if e.kctx.Exited {
 			return 0, fmt.Errorf("call @0x%x: guest exited (code %d) before returning", addr, e.kctx.ExitCode)
+		}
+		if e.stopNote != "" {
+			return 0, fmt.Errorf("call @0x%x: stopped at 0x%x (%s): %s", addr, pc, e.NearestSym(pc), e.stopNote)
 		}
 		return 0, fmt.Errorf("call @0x%x: stopped at 0x%x, not the return sentinel", addr, pc)
 	}

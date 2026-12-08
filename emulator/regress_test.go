@@ -750,3 +750,34 @@ func TestDeleteWeakGlobalRefLeavesStringBuffersAlone(t *testing.T) {
 		}
 	})
 }
+
+// When the emulator itself stops a call — a trap instruction, the syscall
+// budget — the reason belongs in the returned error. It used to be printed to
+// stdout while the error only said "stopped at ..., not the return sentinel".
+func TestStopReasonIsInTheError(t *testing.T) {
+	const brk = 0xd4200000 // brk #0
+	e, err := New(Config{
+		SOPath: "../examples/native/native.so", AssetRoot: "../assets", Engine: "interp",
+		MaxSyscalls: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	if _, err := e.CallFunc(writeCode(t, e, brk)); err == nil || !strings.Contains(err.Error(), "non-syscall exception") {
+		t.Errorf("call into a BRK returned %v, want the trap named", err)
+	}
+	// getpid in a loop: svc #0 with x8 = 172, forever.
+	loop := writeCode(t, e,
+		0xd2801588, // mov x8, #172 (getpid)
+		0xd4000001, // svc #0
+		0x17ffffff, // b .-4
+	)
+	if _, err := e.CallFunc(loop); err == nil || !strings.Contains(err.Error(), "MaxSyscalls") {
+		t.Errorf("syscall loop returned %v, want the syscall budget named", err)
+	}
+	if r, err := e.CallSymbol("add", 2, 3); err != nil || r != 5 {
+		t.Errorf("add afterwards = %d, %v", r, err)
+	}
+}
