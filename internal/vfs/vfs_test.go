@@ -58,3 +58,58 @@ func TestHostPathResolvesRealAssets(t *testing.T) {
 		}
 	}
 }
+
+// Size must agree with Read for every kind of file the VFS serves, since stat
+// and access answer from it without reading the contents.
+func TestSizeMatchesRead(t *testing.T) {
+	v := New("../../assets", 1234, "com.example")
+	v.PutFile("/data/local/tmp/injected", []byte("twelve bytes"))
+	v.SetFallback(func(p string) ([]byte, bool, error) {
+		if p == "/resolver/file" {
+			return []byte("from the resolver"), true, nil
+		}
+		return nil, false, nil
+	})
+	for _, p := range []string{
+		"/system/lib64/libc.so",    // host-backed
+		"/dev/__properties__",      // host-backed, fixed name
+		"/proc/stat",               // host-backed
+		"/proc/self/cmdline",       // synthetic
+		"/data/local/tmp/injected", // injected
+		"/resolver/file",           // FileResolver
+	} {
+		data, err := v.Read(p)
+		n, ok := v.Size(p)
+		if err != nil || !ok || n != int64(len(data)) {
+			t.Errorf("%s: Read gave %d bytes (%v), Size gave %d (found %v)", p, len(data), err, n, ok)
+		}
+	}
+	for _, p := range []string{"/system/lib64/nope.so", "/nowhere", "/system/lib64"} {
+		if _, err := v.Read(p); err == nil {
+			t.Fatalf("%s is unexpectedly readable", p)
+		}
+		if n, ok := v.Size(p); ok {
+			t.Errorf("Size(%s) = %d, found; Read fails for it", p, n)
+		}
+	}
+}
+
+func BenchmarkSizeHostFile(b *testing.B) {
+	v := New("../../assets", 1, "x")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, ok := v.Size("/system/lib64/libc.so"); !ok {
+			b.Fatal("libc.so not found")
+		}
+	}
+}
+
+func BenchmarkReadHostFile(b *testing.B) {
+	v := New("../../assets", 1, "x")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := v.Read("/system/lib64/libc.so"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

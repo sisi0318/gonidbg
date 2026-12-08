@@ -1610,8 +1610,8 @@ func (c *Context) pathExists(p string) (size int64, isDir bool, mode uint32, ok 
 		return 0, false, 0, false
 	}
 	if c.VFS != nil {
-		if data, err := c.VFS.Read(p); err == nil {
-			return int64(len(data)), false, 0x81a4, true
+		if n, found := c.VFS.Size(p); found {
+			return n, false, 0x81a4, true
 		}
 		if c.VFS.Exists(p) {
 			return 0, false, 0x81a4, true

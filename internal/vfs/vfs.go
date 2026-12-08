@@ -154,6 +154,33 @@ func (v *VFS) Read(guest string) ([]byte, error) {
 }
 
 // IsDir reports whether guest names a known virtual directory.
+// Size reports whether guest names a file Read would return, and its length.
+// It resolves the path exactly as Read does but asks the host for a file's size
+// instead of reading it: stat() and access() on a bundled library used to pull
+// the whole file (about 1 MB for libc.so) into memory on every call just to
+// take its length.
+func (v *VFS) Size(guest string) (int64, bool) {
+	clean := path.Clean(guest)
+	if v.fallback != nil {
+		if data, ok, err := v.fallback(clean); ok {
+			return int64(len(data)), err == nil
+		}
+	}
+	if data, ok := v.custom[clean]; ok {
+		return int64(len(data)), true
+	}
+	if gen, ok := v.synth[v.normalizeProc(clean)]; ok {
+		data, err := gen() // synthetic files have no size until generated
+		return int64(len(data)), err == nil
+	}
+	if hp := v.hostPath(clean); hp != "" {
+		if st, err := os.Stat(hp); err == nil && st.Mode().IsRegular() {
+			return st.Size(), true
+		}
+	}
+	return 0, false
+}
+
 func (v *VFS) IsDir(guest string) bool {
 	norm := v.normalizeProc(guest)
 	switch norm {
