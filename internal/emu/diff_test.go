@@ -85,6 +85,16 @@ type result struct {
 	window []byte
 }
 
+// diffFlushEvery is how many cases run between full flushes of unicorn's
+// translation cache. Each case rewrites the instruction under test and drops
+// only that one translation. Run long enough that way, unicorn crashes on
+// Windows (an access violation in the engine after roughly 28,000 cases,
+// whatever the instruction), which made the deep runs BUILD.md recommends
+// impossible there. The exact mechanism inside unicorn was not pinned down; an
+// occasional full flush, which costs tens of milliseconds, avoids it: 100,000
+// cases then complete.
+const diffFlushEvery = 4096
+
 type diffEngine struct {
 	name string
 	b    Backend
@@ -421,6 +431,9 @@ func TestDiffUnicorn(t *testing.T) {
 			continue
 		}
 		tested++
+		if tested%diffFlushEvery == 0 {
+			_ = ref.b.FlushCache()
+		}
 		st := randomState(rng)
 		want, err := ref.run(st, insn)
 		if err != nil {
@@ -506,6 +519,9 @@ func TestCoverageGap(t *testing.T) {
 			continue // only the encodings this interpreter refuses
 		}
 		tested++
+		if tested%diffFlushEvery == 0 {
+			_ = ref.b.FlushCache()
+		}
 
 		// Set up the same state the differential test uses, so a rejection is
 		// about the encoding and not about registers pointing somewhere odd.
