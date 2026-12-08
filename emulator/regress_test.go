@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -509,6 +510,40 @@ func TestFailedCallRestoresSP(t *testing.T) {
 		}
 		if len(entrySP) != 2 || entrySP[0] != entrySP[1] {
 			t.Errorf("SP at call entry was %#x before the failed calls and %#x after", entrySP[0], entrySP[len(entrySP)-1])
+		}
+	})
+}
+
+// A C string that ends on the last bytes of a mapping must be readable even
+// though the page after it is unmapped.
+func TestReadCStrAtEndOfMapping(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		var page uint64
+		for i := 0; i < 64 && page == 0; i++ {
+			p := e.Malloc(0x1000)
+			if _, err := e.ReadBytes(p+0x1000, 1); err != nil {
+				page = p
+			}
+		}
+		if page == 0 {
+			t.Skip("no page followed by unmapped memory")
+		}
+		for _, s := range []string{"abc", "", strings.Repeat("x", 300)} {
+			at := page + 0x1000 - uint64(len(s)) - 1
+			if err := e.WriteCString(at, s); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := e.ReadCStr(at); err != nil || got != s {
+				t.Errorf("ReadCStr of %d bytes ending at the mapping's end = %d bytes, %v", len(s), len(got), err)
+			}
+		}
+		// Unterminated before the unmapped page: return what is there.
+		_ = e.WriteBytes(page+0x1000-4, []byte("wxyz"))
+		if got, err := e.ReadCStr(page + 0x1000 - 4); err != nil || got != "wxyz" {
+			t.Errorf("unterminated tail = %q, %v", got, err)
+		}
+		if _, err := e.ReadCStr(page + 0x1000); err == nil {
+			t.Error("ReadCStr of unmapped memory succeeded")
 		}
 	})
 }

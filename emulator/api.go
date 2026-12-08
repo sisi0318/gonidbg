@@ -1,6 +1,7 @@
 package emulator
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -123,19 +124,22 @@ func (e *Emulator) ReadCStr(addr uint64) (string, error) {
 	}
 	var out []byte
 	for {
-		b, err := e.be.MemRead(addr+uint64(len(out)), 64)
+		// Never read across a page boundary in one go: the string may end on
+		// this page while the next one is unmapped, and a read that touches an
+		// unmapped page fails as a whole. Fixed 64-byte reads did exactly that
+		// for any string within 64 bytes of the end of a mapping.
+		cur := addr + uint64(len(out))
+		b, err := e.be.MemRead(cur, min(256, 0x1000-cur&0xfff))
 		if err != nil {
 			if len(out) > 0 {
 				return string(out), nil
 			}
 			return "", err
 		}
-		for _, c := range b {
-			if c == 0 {
-				return string(out), nil
-			}
-			out = append(out, c)
+		if i := bytes.IndexByte(b, 0); i >= 0 {
+			return string(append(out, b[:i]...)), nil
 		}
+		out = append(out, b...)
 		if len(out) > 1<<20 {
 			return string(out), nil
 		}
