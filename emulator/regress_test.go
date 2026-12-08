@@ -575,3 +575,51 @@ func TestLargeMmapGoesAroundFixedRegions(t *testing.T) {
 		}
 	})
 }
+
+// munmap over a range with a hole in it is legal and must unmap the pages
+// that are mapped. The engines reject an unmap touching an unmapped page, so
+// the range used to leave the allocator table while staying mapped.
+func TestMunmapAcrossHole(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		const page, rw, mapPrivateAnon, mapFixed = 0x1000, 3, 0x22, 0x10
+		call := func(name string, args ...uint64) uint64 {
+			t.Helper()
+			r, err := e.CallSymbol(name, args...)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return r
+		}
+		base := call("mmap", 0, 3*page, rw, mapPrivateAnon, ^uint64(0), 0)
+		if base == ^uint64(0) {
+			t.Fatal("mmap failed")
+		}
+		if err := e.WriteBytes(base, []byte{0xAA}); err != nil {
+			t.Fatal(err)
+		}
+		if rc := call("munmap", base+page, page); rc != 0 { // punch the hole
+			t.Fatalf("munmap(middle) = %d", rc)
+		}
+		if rc := call("munmap", base, 3*page); rc != 0 { // spans the hole
+			t.Fatalf("munmap(all) = %d", rc)
+		}
+		for _, off := range []uint64{0, 2 * page} {
+			if _, err := e.ReadBytes(base+off, 1); err == nil {
+				t.Errorf("page at +%#x is still mapped after munmap", off)
+			}
+		}
+		// The addresses are reusable, and what comes back is fresh memory.
+		again := call("mmap", base, 3*page, rw, mapPrivateAnon|mapFixed, ^uint64(0), 0)
+		if again != base {
+			t.Fatalf("mmap(MAP_FIXED) over the freed range = %#x", again)
+		}
+		if b, err := e.ReadBytes(base, 1); err != nil || b[0] != 0 {
+			t.Errorf("remapped page reads %v, %v; want 0", b, err)
+		}
+		// MAP_FIXED over a partly mapped range.
+		call("munmap", base+page, page)
+		if r := call("mmap", base, 3*page, rw, mapPrivateAnon|mapFixed, ^uint64(0), 0); r != base {
+			t.Errorf("mmap(MAP_FIXED) over a range with a hole = %#x", r)
+		}
+	})
+}

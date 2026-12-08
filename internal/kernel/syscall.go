@@ -644,15 +644,15 @@ func sysMmap(c *Context, a [6]uint64) int64 {
 	var addr uint64
 	if flags&mapFixed != 0 && hint != 0 {
 		addr = hint &^ 0xfff
+		// MAP_FIXED replaces whatever is there, mapped or not.
+		c.unmapRange(addr, length)
 		if c.Mem != nil {
-			c.Mem.Munmap(addr, length)
 			desc := "mmap-fixed"
 			if flags&mapAnon == 0 {
 				desc = descFileMap
 			}
 			_ = c.Mem.Map(addr, length, prot, desc)
 		}
-		_ = c.B.MemUnmap(addr, length)
 	} else if c.Mem != nil {
 		desc := "mmap"
 		if flags&mapAnon == 0 {
@@ -695,10 +695,7 @@ func sysMremap(c *Context, a [6]uint64) int64 {
 	}
 	if newLen <= oldLen {
 		if newLen < oldLen {
-			if c.Mem != nil {
-				c.Mem.Munmap(oldAddr+newLen, oldLen-newLen)
-			}
-			_ = c.B.MemUnmap(oldAddr+newLen, oldLen-newLen)
+			c.unmapRange(oldAddr+newLen, oldLen-newLen)
 		}
 		return int64(oldAddr)
 	}
@@ -729,10 +726,7 @@ func sysMremap(c *Context, a [6]uint64) int64 {
 		return -ENOMEM
 	}
 	_ = c.B.MemWrite(newAddr, oldData)
-	if c.Mem != nil {
-		c.Mem.Munmap(oldAddr, oldLen)
-	}
-	_ = c.B.MemUnmap(oldAddr, oldLen)
+	c.unmapRange(oldAddr, oldLen)
 	return int64(newAddr)
 }
 
@@ -1766,14 +1760,41 @@ func sysGetrandom(c *Context, a [6]uint64) int64 {
 }
 
 func sysMunmap(c *Context, a [6]uint64) int64 {
-	if a[1] == 0 || a[0]&0xfff != 0 {
+	if a[1] == 0 || a[0]&0xfff != 0 || a[1] > maxMapLen {
 		return -EINVAL
 	}
-	if c.Mem != nil {
-		c.Mem.Munmap(a[0], a[1])
-	}
-	_ = c.B.MemUnmap(a[0], pageUp(a[1]))
+	c.unmapRange(a[0], pageUp(a[1]))
 	return 0
+}
+
+// unmapRange removes [addr, addr+size) from the allocator table and from the
+// engine.
+//
+// munmap may cover pages that are not mapped — a range spanning a hole, or one
+// that is partly gone already — and simply skips them. The engines do not:
+// they reject an unmap that touches any unmapped page. Passing the range
+// through whole therefore dropped it from the table while every page in it
+// stayed mapped on the engine, and the next mmap handed those addresses out
+// again only to fail there. So the engine is asked once per mapped piece.
+func (c *Context) unmapRange(addr, size uint64) {
+	if c.Mem == nil {
+		_ = c.B.MemUnmap(addr, size)
+		return
+	}
+	end := addr + size
+	regs := c.Mem.Regions()
+	i := sort.Search(len(regs), func(i int) bool { return regs[i].End() > addr })
+	tracked := false
+	for ; i < len(regs) && regs[i].Addr < end; i++ {
+		lo, hi := max(regs[i].Addr, addr), min(regs[i].End(), end)
+		_ = c.B.MemUnmap(lo, hi-lo)
+		tracked = true
+	}
+	if !tracked {
+		// Not allocator memory (the brk heap, a module segment): best effort.
+		_ = c.B.MemUnmap(addr, size)
+	}
+	c.Mem.Munmap(addr, size)
 }
 
 func sysMprotect(c *Context, a [6]uint64) int64 {
