@@ -885,7 +885,7 @@ func (e *Emulator) syscallLimit() int {
 // library has no business writing to its host's stdout unasked.
 func (e *Emulator) logf(format string, args ...any) {
 	if e.cfg.Verbose {
-		fmt.Fprintln(os.Stderr, fmt.Sprintf(format, args...))
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	}
 }
 
