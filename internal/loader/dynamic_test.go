@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -103,5 +104,21 @@ func TestParseRejectsImageWithoutDynamicInfo(t *testing.T) {
 	}
 	if _, err := ParseBytes("nodyn.so", cp); err == nil || !strings.Contains(err.Error(), "PT_DYNAMIC") {
 		t.Errorf("ParseBytes = %v, want an error naming PT_DYNAMIC", err)
+	}
+}
+
+// A packed-relocation header is a few bytes; the count it declares must not be
+// reserved up front. This one claims the maximum and then ends.
+func TestPackedRelocHeaderDoesNotPreallocate(t *testing.T) {
+	stream := append([]byte("APS2"), 0x80, 0x80, 0x80, 0x08, 0x00) // count = 1<<24, offset = 0
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := decodeAPS2(stream, nil)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Error("a stream that ends after its header decoded without error")
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 16<<20 {
+		t.Errorf("decoding a %d-byte stream allocated %d MiB", len(stream), grew>>20)
 	}
 }

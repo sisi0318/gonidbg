@@ -3,6 +3,8 @@ package kernel
 import (
 	"bytes"
 	"encoding/binary"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/sisi0318/gonidbg/internal/memory"
@@ -320,5 +322,35 @@ func TestOpenFlags(t *testing.T) {
 	// An empty path names nothing, whatever the overlay holds.
 	if r := h.open("", 0); r != -ENOENT {
 		t.Errorf("open(\"\") = %d, want -ENOENT", r)
+	}
+}
+
+// A directory listing must come out in the same order every time.
+func TestDirEntriesAreOrdered(t *testing.T) {
+	h := newFS(t)
+	names := []string{"q", "b", "x", "a", "m", "c", "z", "k"}
+	for _, n := range names {
+		h.mustOpen("/data/dir/"+n, oCREAT|oRDWR)
+	}
+	sysMkdirat(h.c, [6]uint64{^uint64(99), h.path(0, "/data/dir/sub"), 0o755})
+	var first []string
+	for round := 0; round < 20; round++ {
+		var got []string
+		for _, e := range h.c.dirEntries("/data/dir") {
+			got = append(got, e.Name)
+		}
+		if round == 0 {
+			first = got
+			if len(got) != len(names)+3 || got[0] != "." || got[1] != ".." {
+				t.Fatalf("listing = %v", got)
+			}
+			if !sort.StringsAreSorted(got[2:]) {
+				t.Errorf("listing is not sorted: %v", got)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(got, first) {
+			t.Fatalf("listing changed between calls:\n %v\n %v", first, got)
+		}
 	}
 }

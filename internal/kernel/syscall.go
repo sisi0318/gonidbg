@@ -2134,6 +2134,11 @@ func (c *Context) dirEntries(dir string) []vfs.DirEntry {
 			}
 		}
 	}
+	// The overlay and directory sets are Go maps, so without this the order
+	// changed from call to call. getdents64 walks the listing by index across
+	// calls: a listing longer than one buffer could then skip or repeat
+	// entries, and two runs with a pinned clock and seed still differed.
+	sort.Slice(out[2:], func(i, j int) bool { return out[2+i].Name < out[2+j].Name })
 	return out
 }
 

@@ -90,7 +90,10 @@ func decodeAPS2(data []byte, implicit func(vaddr uint64) int64) ([]Reloc, error)
 		return nil, err
 	}
 
-	out := make([]Reloc, 0, total)
+	// Reserve for the declared count only up to a point: the count is nine
+	// bytes of header, and reserving all of it up front let a file that small
+	// ask for half a gigabyte before the first group was even read.
+	out := make([]Reloc, 0, min(total, 1<<16))
 	var addend int64
 	for int64(len(out)) < total {
 		groupSize, err := s.next()
