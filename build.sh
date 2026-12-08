@@ -123,6 +123,11 @@ echo "[build] gonidbg$EXE  (CLI, engine, -tags \"$TAGS\")"
 CGO_ENABLED=1 go build -tags "$TAGS" ${LDARGS[@]+"${LDARGS[@]}"} -o "$OUT/gonidbg$EXE" ./cmd/gonidbg
 
 # Optional: the Douyin X-* HTTP sign server (examples/dy-server -> "douyin").
+if [ "${WITH_SERVER:-0}" = "1" ] && [ ! -d examples/dy-server ]; then
+  echo "[error] WITH_SERVER=1 but examples/dy-server is not present."
+  echo "        It is not part of the repository; add your own copy or drop WITH_SERVER."
+  exit 1
+fi
 if [ "${WITH_SERVER:-0}" = "1" ]; then
   echo "[build] douyin$EXE  (dy-server HTTP sign service, -tags \"$TAGS\")"
   CGO_ENABLED=1 go build -tags "$TAGS" ${LDARGS[@]+"${LDARGS[@]}"} -o "$OUT/douyin$EXE" ./examples/dy-server

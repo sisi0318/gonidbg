@@ -63,8 +63,11 @@ jobs:
         if: steps.dyncache.outputs.cache-hit != 'true'
         run: ZIG_TARGET=x86_64-linux-musl DYN_VENDOR=$HOME/dynvendor-musl ./build-dynarmic.sh
 
+      # No WITH_SERVER here: examples/dy-server is deliberately not in the
+      # repository (it wraps a proprietary library), so it cannot be built from a
+      # checkout.
       - name: Build the binaries
-        run: PORTABLE=1 WITH_SERVER=1 DYN_VENDOR=$HOME/dynvendor-musl ./build.sh
+        run: PORTABLE=1 DYN_VENDOR=$HOME/dynvendor-musl ./build.sh
 
       # A static binary that silently depends on something would defeat the
       # point, so check it really is static and really runs.
@@ -81,25 +84,18 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: gonidbg-linux-amd64-static
-          path: |
-            bin/gonidbg
-            bin/douyin
+          path: bin/gonidbg
 
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
-          files: |
-            bin/gonidbg
-            bin/douyin
+          files: bin/gonidbg
           body: |
-            Prebuilt binaries with the **dynarmic** JIT statically linked, so you
-            do not need a C++ toolchain to get the fast engine.
-
-            - `gonidbg` — the CLI. `-engine dynarmic` (fastest) or `-engine interp`
-              (pure Go, always available).
-            - `douyin` — the HTTP sign service (`examples/dy-server`); bring your
-              own `.so`.
+            Prebuilt `gonidbg` CLI with the **dynarmic** JIT statically linked, so
+            you do not need a C++ toolchain to get the fast engine. Run it with
+            `-engine dynarmic` (fastest) or `-engine interp` (pure Go, always
+            available).
 
             Linux x86-64, built against musl and fully static: no libc and no
             shared library to ship alongside. Unicorn is not included, since it
