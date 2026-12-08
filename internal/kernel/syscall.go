@@ -810,53 +810,76 @@ func sysWritev(c *Context, a [6]uint64) int64 {
 	if wf == nil && (fd < 0 || fd > 2) {
 		return -EBADF
 	}
+	if cnt > 1024 { // IOV_MAX
+		return -EINVAL
+	}
 	total := int64(0)
-	for i := uint64(0); i < cnt && i < 1024; i++ {
+	// A failure after some bytes went out is reported as a short write.
+	fail := func(errno int64) int64 {
+		if total == 0 {
+			return errno
+		}
+		return total
+	}
+	for i := uint64(0); i < cnt; i++ {
 		ent, err := c.B.MemRead(iov+i*16, 16)
 		if err != nil {
-			if total == 0 {
-				return -EFAULT
-			}
-			break
+			return fail(-EFAULT)
 		}
 		base := binary.LittleEndian.Uint64(ent[0:])
 		ln := binary.LittleEndian.Uint64(ent[8:])
-		if ln == 0 {
-			continue
-		}
-		if ln > 1<<20 {
-			ln = 1 << 20
-		}
-		d, err := c.B.MemRead(base, ln)
-		if err != nil {
-			if total == 0 {
-				return -EFAULT
+		// One iovec is written in pieces of at most 1 MiB. It used to be cut to
+		// its first 1 MiB with the next iovec written straight after, so the
+		// caller saw a short count while the file already held later data at the
+		// offset it was about to resume from.
+		for ln > 0 {
+			if total >= maxRWLen {
+				return total
 			}
-			break
-		}
-		if wf != nil {
-			switch {
-			case wf.kind == fkNull:
-			case wf.kind == fkPipeW:
-				if c.pipes == nil {
-					c.pipes = map[int][]byte{}
-				}
-				c.pipes[wf.pipeID] = append(c.pipes[wf.pipeID], d...)
-			case wf.writable:
-				off := wf.pos
-				if wf.flags&oAPPEND != 0 {
-					off = int64(len(c.wstore()[wf.path]))
-				}
-				c.writeOverlay(wf, off, d, true)
-			default:
-				return -EBADF
+			n := min(ln, 1<<20)
+			d, err := c.B.MemRead(base, n)
+			if err != nil {
+				return fail(-EFAULT)
 			}
-		} else if c.Verbose {
-			fmt.Printf("[writev fd=%d] %s\n", fd, string(d))
+			if r := c.writevChunk(wf, fd, d); r < 0 {
+				return fail(r)
+			}
+			total += int64(n)
+			base += n
+			ln -= n
 		}
-		total += int64(len(d))
 	}
 	return total
+}
+
+// writevChunk writes one piece of a writev to wf (nil = stdout/stderr) and
+// returns 0 or a negative errno.
+func (c *Context) writevChunk(wf *openFile, fd int32, d []byte) int64 {
+	if wf == nil {
+		if c.Verbose {
+			fmt.Printf("[writev fd=%d] %s\n", fd, string(d))
+		}
+		return 0
+	}
+	switch {
+	case wf.kind == fkNull:
+	case wf.kind == fkPipeW:
+		if c.pipes == nil {
+			c.pipes = map[int][]byte{}
+		}
+		c.pipes[wf.pipeID] = append(c.pipes[wf.pipeID], d...)
+	case wf.writable:
+		off := wf.pos
+		if wf.flags&oAPPEND != 0 {
+			off = int64(len(c.wstore()[wf.path]))
+		}
+		if r := c.writeOverlay(wf, off, d, true); r < 0 {
+			return r
+		}
+	default:
+		return -EBADF
+	}
+	return 0
 }
 
 func sysReadv(c *Context, a [6]uint64) int64 {
