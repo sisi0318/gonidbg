@@ -187,6 +187,11 @@ type Emulator struct {
 	// host callback (a Replace hook, a JNI handler, dlopen running a library's
 	// initializers) calls back into guest code while an outer call is suspended.
 	callDepth int
+	// linkGen identifies the current state of the module table and the symbol,
+	// stub and host-function maps (everything linkSnapshot captures). It changes
+	// on every mutation and is never reused — linkSeq only counts up — so
+	// Restore can tell in O(1) whether that state moved since a snapshot.
+	linkGen, linkSeq uint64
 
 	jniEnv       uint64         // guest JNIEnv* (points to a stub function table)
 	javaVM       uint64         // guest JavaVM*
@@ -277,7 +282,9 @@ func (e *Emulator) SetProperty(key, val string) {
 		e.props = map[string]string{}
 	}
 	e.props[key] = val
-	e.installHostFn("__system_property_get", hostSystemPropertyGet)
+	if _, ok := e.hostByName["__system_property_get"]; !ok {
+		e.installHostFn("__system_property_get", hostSystemPropertyGet)
+	}
 }
 
 // GetProperty resolves a system property using the same precedence as
@@ -517,7 +524,14 @@ func (e *Emulator) boot() error {
 	return nil
 }
 
+// linkTouched records a change to the state linkSnapshot captures.
+func (e *Emulator) linkTouched() {
+	e.linkSeq++
+	e.linkGen = e.linkSeq
+}
+
 func (e *Emulator) ensureHostStub(name string, fn hostFn) uint64 {
+	e.linkTouched()
 	if a, ok := e.hostStubs[name]; ok {
 		e.hostImpl[a] = fn
 		e.syms[name] = a
@@ -531,6 +545,7 @@ func (e *Emulator) ensureHostStub(name string, fn hostFn) uint64 {
 }
 
 func (e *Emulator) installHostFn(name string, fn hostFn) {
+	e.linkTouched()
 	e.hostByName[name] = fn
 	e.ensureHostStub(name, fn)
 }
@@ -546,6 +561,7 @@ func (e *Emulator) LoadLibrary(path string) (*Module, error) {
 		return nil, err
 	}
 	if e.main == nil && !m.sysLib {
+		e.linkTouched()
 		e.main = m
 	}
 	if err := e.RunInit(m); err != nil {
@@ -632,6 +648,7 @@ func (e *Emulator) linkImage(img *loader.Image, path, name string, sysLib bool) 
 		}
 	}
 
+	e.linkTouched()
 	base := e.nextBase
 	span := (img.LoadSpan + 0xfff) &^ 0xfff
 	e.nextBase = base + span + 0x100000 // 1 MiB guard gap between modules
@@ -726,6 +743,7 @@ func (e *Emulator) resolveSymbol(name string, weak bool) (uint64, bool) {
 // makeStub emits `svc #0 ; ret` at a fresh stub address (traps to onInterrupt,
 // which returns to the caller). Used for unresolved imports and JNI table slots.
 func (e *Emulator) makeStub(name string) uint64 {
+	e.linkTouched()
 	a := e.nextStub
 	e.nextStub += 8
 	_ = e.be.MemWrite(a, []byte{0x01, 0x00, 0x00, 0xd4, 0xc0, 0x03, 0x5f, 0xd6})
@@ -992,6 +1010,7 @@ func (e *Emulator) RunInit(m *Module) error {
 	if m == nil || m.inited {
 		return nil
 	}
+	e.linkTouched()
 	m.inited = true
 	for _, dep := range m.deps {
 		if err := e.RunInit(dep); err != nil {

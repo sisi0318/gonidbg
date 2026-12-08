@@ -3,6 +3,8 @@ package emulator
 import (
 	"debug/elf"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/sisi0318/gonidbg/dvm"
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -36,6 +38,80 @@ type Snapshot struct {
 	props        map[string]string
 	dlStrCache   map[string]uint64
 	nextFiberID  int
+	link         linkSnapshot
+}
+
+// linkSnapshot is the module table plus the symbol, stub and host-function
+// maps. Guest memory is rewound by Restore, so these have to be rewound with
+// it: a library loaded after the snapshot (a guest dlopen, typically) would
+// otherwise stay listed with its symbols pointing at pages that no longer
+// exist, and the next call into it would fault.
+type linkSnapshot struct {
+	gen                uint64
+	modules            []*Module
+	inited             []bool
+	main               *Module
+	nextBase, nextStub uint64
+	syms               map[string]uint64
+	stubs              map[uint64]string
+	hostByName         map[string]hostFn
+	hostStubs          map[string]uint64
+	hostImpl           map[uint64]hostFn
+}
+
+func (e *Emulator) snapshotLink() linkSnapshot {
+	ls := linkSnapshot{
+		gen:        e.linkGen,
+		modules:    slices.Clone(e.modules),
+		inited:     make([]bool, len(e.modules)),
+		main:       e.main,
+		nextBase:   e.nextBase,
+		nextStub:   e.nextStub,
+		syms:       maps.Clone(e.syms),
+		stubs:      maps.Clone(e.stubs),
+		hostByName: maps.Clone(e.hostByName),
+		hostStubs:  maps.Clone(e.hostStubs),
+		hostImpl:   maps.Clone(e.hostImpl),
+	}
+	for i, m := range e.modules {
+		ls.inited[i] = m.inited
+	}
+	return ls
+}
+
+// restoreLink rewinds the link state to ls. The maps are cloned again so the
+// snapshot stays reusable; this only runs when the state actually changed.
+func (e *Emulator) restoreLink(ls *linkSnapshot) {
+	if e.linkGen == ls.gen {
+		return
+	}
+	e.modules = slices.Clone(ls.modules)
+	for i, m := range e.modules {
+		m.inited = ls.inited[i]
+	}
+	e.main = ls.main
+	e.nextBase, e.nextStub = ls.nextBase, ls.nextStub
+	e.syms = maps.Clone(ls.syms)
+	e.stubs = maps.Clone(ls.stubs)
+	e.hostByName = maps.Clone(ls.hostByName)
+	e.hostStubs = maps.Clone(ls.hostStubs)
+	e.hostImpl = maps.Clone(ls.hostImpl)
+	clear(e.loading)
+	e.linkGen = ls.gen
+}
+
+// modulesNotIn lists the currently loaded modules that ls does not know.
+func (e *Emulator) modulesNotIn(ls *linkSnapshot) []*Module {
+	if e.linkGen == ls.gen {
+		return nil
+	}
+	var extra []*Module
+	for _, m := range e.modules {
+		if !slices.Contains(ls.modules, m) {
+			extra = append(extra, m)
+		}
+	}
+	return extra
 }
 
 type memWrite struct {
@@ -182,6 +258,7 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 		props:        props,
 		dlStrCache:   dlStrCache,
 		nextFiberID:  e.nextFiberID,
+		link:         e.snapshotLink(),
 	}, nil
 }
 
@@ -214,6 +291,14 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 			return fmt.Errorf("restore: mem: %w", err)
 		}
 	} else {
+		// 0) Unmap libraries loaded after the snapshot: they are in neither the
+		//    arena table nor snap.regions, so nothing below would remove them.
+		for _, m := range e.modulesNotIn(&snap.link) {
+			for _, s := range m.Img.Segments {
+				lo := m.Base + pageDown(s.Vaddr)
+				_ = e.be.MemUnmap(lo, m.Base+pageUp(s.Vaddr+s.MemSz)-lo)
+			}
+		}
 		// 1) Unmap arena regions mapped after the snapshot.
 		snapSet := make(map[uint64]uint64, len(snap.layout))
 		for _, r := range snap.layout {
@@ -251,6 +336,7 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 		return fmt.Errorf("restore: cpu: %w", err)
 	}
 
+	e.restoreLink(&snap.link)
 	e.vm.Restore(snap.vmstate)
 	e.classRefs = make(map[string]dvm.Ref, len(snap.classRefs))
 	for k, v := range snap.classRefs {

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"os"
 	"testing"
 
 	"github.com/sisi0318/gonidbg/dvm"
@@ -252,4 +253,46 @@ func TestJNIParamKinds(t *testing.T) {
 			t.Errorf("jniParamKinds(%q) accepted a malformed descriptor", bad)
 		}
 	}
+}
+
+// Restore must forget a library that was loaded after the snapshot. Guest
+// memory is rewound, so a module left in the table had symbols pointing at
+// pages that no longer existed (interp) or kept its mutated data (unicorn).
+func TestRestoreForgetsModulesLoadedAfterSnapshot(t *testing.T) {
+	raw, err := os.ReadFile("../examples/native/native.so")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		snap, err := e.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Free()
+		before := len(e.Modules())
+
+		for round := 0; round < 3; round++ {
+			m, err := e.LoadModuleBytes(raw, "libsecond.so")
+			if err != nil {
+				t.Fatalf("round %d: load: %v", round, err)
+			}
+			addr, ok := m.Sym("add")
+			if !ok {
+				t.Fatal("libsecond.so has no add")
+			}
+			if r, err := e.CallFunc(addr, 2, 3); err != nil || r != 5 {
+				t.Fatalf("round %d: add in late module = %d, %v", round, r, err)
+			}
+			if err := e.Restore(snap); err != nil {
+				t.Fatal(err)
+			}
+			if e.FindModule("libsecond.so") != nil || len(e.Modules()) != before {
+				t.Fatalf("round %d: %d modules after Restore, want %d (libsecond.so forgotten)",
+					round, len(e.Modules()), before)
+			}
+			if r, err := e.CallSymbol("add", 20, 22); err != nil || r != 42 {
+				t.Fatalf("round %d: add in the original module = %d, %v", round, r, err)
+			}
+		}
+	})
 }
