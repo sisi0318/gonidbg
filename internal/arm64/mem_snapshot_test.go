@@ -46,3 +46,33 @@ func TestRestoreWithSeveralLiveSnapshots(t *testing.T) {
 		t.Errorf("after Restore(A) again: %d, want 1", got)
 	}
 }
+
+// A count large enough to wrap the instruction counter means "no limit", not
+// "stop immediately".
+func TestRunCountDoesNotWrap(t *testing.T) {
+	const nop = 0xd503201f
+	c := newTest(t, nop, nop, nop, 0xd4200000) // ..., brk
+	run(t, c, 1)
+	hit := false
+	c.AddInterruptHook(func(uint32) { hit = true; c.Stop() })
+	if err := c.Run(0, ^uint64(0)); err != nil {
+		t.Fatal(err)
+	}
+	if !hit || c.PC != tCode+12 {
+		t.Errorf("Run with a huge count stopped at %#x (brk reached: %v), want it to run to the brk at %#x", c.PC, hit, uint64(tCode+12))
+	}
+}
+
+func TestDisasmForms(t *testing.T) {
+	for insn, want := range map[uint32]string{
+		0x0b228020: "add w0, w1, w2, sxtb",
+		0x6b22c03f: "cmp w1, w2, sxtw",
+		0x4e221c20: "and v0.16b, v1.16b, v2.16b",
+		0x4ea11c20: "mov v0.16b, v1.16b",
+		0x6e221c20: "eor v0.16b, v1.16b, v2.16b",
+	} {
+		if got := Disasm(insn, 0); got != want {
+			t.Errorf("Disasm(%#08x) = %q, want %q", insn, got, want)
+		}
+	}
+}

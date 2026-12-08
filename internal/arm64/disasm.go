@@ -700,7 +700,12 @@ func disasmDPReg(raw uint32) string {
 	if op1 == 0 {
 		sh := (raw >> 22) & 3
 		imm6 := (raw >> 10) & 63
-		if !sf && imm6 >= 32 {
+		// A 32-bit shift amount must be below 32. Only the shifted-register
+		// forms have one: in the extended-register form the same bits hold
+		// option:imm3, and rejecting on them printed every 32-bit add/sub/cmp
+		// with an sxtb/sxth/sxtw/sxtx extension as a raw .word.
+		extended := op2&8 != 0 && op2&1 != 0
+		if !sf && imm6 >= 32 && !extended {
 			return ""
 		}
 		tail := gpr(rm, sf, false)
@@ -942,7 +947,9 @@ func disasmSIMDFP(raw uint32) string {
 		}
 	}
 	// Common AdvSIMD bitwise / MOV / EOR / ADD / DUP / PMULL
-	if raw&0x9f200c00 == 0x0e200400 && ((raw>>11)&31) == 0b00011 {
+	// (Mask bit 10 only: bit 11 belongs to the opcode field tested next, and
+	// requiring it clear made this whole branch unreachable.)
+	if raw&0x9f200400 == 0x0e200400 && ((raw>>11)&31) == 0b00011 {
 		q := (raw >> 30) & 1
 		arr := [2]string{"8b", "16b"}[q]
 		sel := ((raw>>29)&1)<<2 | ((raw >> 22) & 3)

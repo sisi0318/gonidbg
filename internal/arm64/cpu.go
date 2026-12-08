@@ -257,7 +257,7 @@ func (c *CPU) Run(until, count uint64) (err error) {
 		}
 	}()
 	limit := ^uint64(0)
-	if count != 0 {
+	if count != 0 && c.icount+count > c.icount { // (else the sum wrapped: no limit)
 		limit = c.icount + count
 	}
 	m := &c.Mem

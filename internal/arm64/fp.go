@@ -524,6 +524,9 @@ func fpMaxNum(a, b float64) float64 {
 	if isSignalingNaN(a) || isSignalingNaN(b) {
 		return nanFix(defaultNaN, a, b)
 	}
+	if math.IsNaN(a) && math.IsNaN(b) {
+		return a // two quiet NaNs: FPProcessNaNs picks the first operand
+	}
 	if math.IsNaN(a) {
 		return b
 	}
@@ -536,6 +539,9 @@ func fpMaxNum(a, b float64) float64 {
 func fpMinNum(a, b float64) float64 {
 	if isSignalingNaN(a) || isSignalingNaN(b) {
 		return nanFix(defaultNaN, a, b)
+	}
+	if math.IsNaN(a) && math.IsNaN(b) {
+		return a
 	}
 	if math.IsNaN(a) {
 		return b

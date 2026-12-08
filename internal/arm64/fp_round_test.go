@@ -131,3 +131,22 @@ func TestVectorFrintiAndFrintx(t *testing.T) {
 		}
 	}
 }
+
+// FMAXNM/FMINNM of two quiet NaNs return the first operand's NaN.
+func TestFmaxnmTwoQuietNaNs(t *testing.T) {
+	for name, insn := range map[string]uint32{"fmaxnm": 0x1e626820, "fminnm": 0x1e627820} { // d0, d1, d2
+		c := newTest(t, insn)
+		c.V[1], c.V[2] = Vec{0x7ff8000000000001}, Vec{0x7ff8000000000002}
+		run(t, c, 1)
+		if got := c.V[0][0]; got != 0x7ff8000000000001 {
+			t.Errorf("%s(qNaN#1, qNaN#2) = %#x, want the first operand", name, got)
+		}
+		// One NaN: the number wins, whichever side it is on.
+		c = newTest(t, insn)
+		c.V[1], c.V[2] = Vec{0x7ff8000000000001}, Vec{math.Float64bits(3)}
+		run(t, c, 1)
+		if got := math.Float64frombits(c.V[0][0]); got != 3 {
+			t.Errorf("%s(qNaN, 3) = %v, want 3", name, got)
+		}
+	}
+}
