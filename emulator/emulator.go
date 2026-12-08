@@ -183,6 +183,10 @@ type Emulator struct {
 	stubs    map[uint64]string // svc addr -> import/JNI name
 	stubHits map[string]int
 	scCount  int // syscalls in current CallFunc (runaway guard)
+	// callDepth counts CallFunc invocations in progress. It is above zero when a
+	// host callback (a Replace hook, a JNI handler, dlopen running a library's
+	// initializers) calls back into guest code while an outer call is suspended.
+	callDepth int
 
 	jniEnv       uint64         // guest JNIEnv* (points to a stub function table)
 	javaVM       uint64         // guest JavaVM*
@@ -865,6 +869,25 @@ func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
 	if e.closed() {
 		return 0, errClosed
 	}
+	if e.callDepth > 0 {
+		// Re-entrant call: we are inside a host callback and the outer guest
+		// call is suspended mid-flight. Running the callee moves PC to the
+		// sentinel and overwrites LR (and every caller-saved register), so
+		// without this the outer call would "return" the moment the callback
+		// finished, silently skipping the rest of the guest function.
+		ctx, err := e.be.SaveContext()
+		if err != nil {
+			return 0, fmt.Errorf("nested call @0x%x: save context: %w", addr, err)
+		}
+		savedSC := e.scCount
+		defer func() {
+			_ = e.be.RestoreContext(ctx)
+			_ = ctx.Free()
+			e.scCount = savedSC
+		}()
+	}
+	e.callDepth++
+	defer func() { e.callDepth-- }()
 	var origSP uint64
 	spilled := len(args) > 8
 	if spilled {
