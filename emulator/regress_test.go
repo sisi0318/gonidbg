@@ -3,6 +3,7 @@
 package emulator
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -58,6 +59,37 @@ func TestNestedCallFromHostCallback(t *testing.T) {
 		}
 		if got != 7 {
 			t.Errorf("uname_machine_len() = %d after a nested call in its uname hook; want 7", int64(got))
+		}
+	})
+}
+
+// calloc() must return zeroed memory even when it reuses a block that was
+// freed dirty. bionic's jemalloc purges freed runs with madvise(MADV_DONTNEED)
+// and trusts the kernel to have zeroed them; madvise used to be a no-op.
+func TestCallocAfterFreeIsZero(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		mustCall := func(name string, args ...uint64) uint64 {
+			t.Helper()
+			r, err := e.CallSymbol(name, args...)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return r
+		}
+		for _, n := range []uint64{64 << 10, 256 << 10, 1 << 20} {
+			p := mustCall("malloc", n)
+			if err := e.WriteBytes(p, bytes.Repeat([]byte{0xAA}, int(n))); err != nil {
+				t.Fatal(err)
+			}
+			mustCall("free", p)
+			q := mustCall("calloc", 1, n)
+			got, err := e.ReadBytes(q, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dirty := len(got) - bytes.Count(got, []byte{0}); dirty != 0 {
+				t.Errorf("calloc(1, %d) reused 0x%x with %d non-zero bytes", n, q, dirty)
+			}
 		}
 	})
 }

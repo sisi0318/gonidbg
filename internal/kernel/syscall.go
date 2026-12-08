@@ -388,7 +388,7 @@ var table = map[uint64]Handler{
 	SYS_rt_sigprocmask:  func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_rt_sigtimedwait: func(c *Context, _ [6]uint64) int64 { return -EAGAIN },
 	SYS_prctl:           func(c *Context, _ [6]uint64) int64 { return 0 },
-	SYS_madvise:         func(c *Context, _ [6]uint64) int64 { return 0 },
+	SYS_madvise:         sysMadvise,
 	SYS_fsync:           func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_fdatasync:       func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_nanosleep:       func(c *Context, _ [6]uint64) int64 { return 0 },
@@ -625,11 +625,19 @@ func sysMmap(c *Context, a [6]uint64) int64 {
 		addr = hint &^ 0xfff
 		if c.Mem != nil {
 			c.Mem.Munmap(addr, length)
-			_ = c.Mem.Map(addr, length, prot, "mmap-fixed")
+			desc := "mmap-fixed"
+			if flags&mapAnon == 0 {
+				desc = descFileMap
+			}
+			_ = c.Mem.Map(addr, length, prot, desc)
 		}
 		_ = c.B.MemUnmap(addr, length)
 	} else if c.Mem != nil {
-		addr = c.Mem.Mmap(length, prot, "mmap")
+		desc := "mmap"
+		if flags&mapAnon == 0 {
+			desc = descFileMap
+		}
+		addr = c.Mem.Mmap(length, prot, desc)
 	} else {
 		addr = 0x40000000
 	}
@@ -1702,6 +1710,63 @@ func sysMprotect(c *Context, a [6]uint64) int64 {
 }
 
 func pageUp(x uint64) uint64 { return (x + 0xfff) &^ 0xfff }
+
+// descFileMap tags a file-backed mapping in the Space so madvise can tell it
+// from anonymous memory.
+const descFileMap = "mmap-file"
+
+const madvDontNeed = 4
+
+var zeroChunk [64 << 10]byte
+
+// sysMadvise implements the one advice value with a visible effect:
+// MADV_DONTNEED on private anonymous memory drops the pages, so the next read
+// sees zeros. bionic's jemalloc depends on that — it purges freed runs with
+// MADV_DONTNEED and then hands them out through calloc() without clearing them
+// again. Treating the call as a no-op made calloc() return whatever the previous
+// owner of the block had left there.
+func sysMadvise(c *Context, a [6]uint64) int64 {
+	addr, length := a[0], a[1]
+	if int32(a[2]) != madvDontNeed || length == 0 {
+		return 0
+	}
+	if addr&0xfff != 0 {
+		return -EINVAL
+	}
+	end := addr + pageUp(length)
+	if end <= addr {
+		return -EINVAL
+	}
+	if c.Mem == nil {
+		c.zeroRange(addr, end)
+		return 0
+	}
+	regs := c.Mem.Regions()
+	i := sort.Search(len(regs), func(i int) bool { return regs[i].End() > addr })
+	for ; i < len(regs) && regs[i].Addr < end; i++ {
+		// A file-backed private mapping would revert to the file's contents,
+		// which the Space does not keep; leave those pages as they are.
+		if regs[i].Desc == descFileMap {
+			continue
+		}
+		c.zeroRange(max(regs[i].Addr, addr), min(regs[i].End(), end))
+	}
+	return 0
+}
+
+// zeroRange clears [lo, hi) in guest memory, skipping anything unmapped.
+func (c *Context) zeroRange(lo, hi uint64) {
+	for lo < hi {
+		n := min(hi-lo, uint64(len(zeroChunk)))
+		if c.B.MemWrite(lo, zeroChunk[:n]) != nil && n > 0x1000 {
+			// Part of the chunk is unmapped: retry page by page.
+			for p := lo; p < lo+n; p += 0x1000 {
+				_ = c.B.MemWrite(p, zeroChunk[:0x1000])
+			}
+		}
+		lo += n
+	}
+}
 
 func sysUname(c *Context, a [6]uint64) int64 {
 	var buf [6 * 65]byte
