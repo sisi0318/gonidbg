@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -672,4 +673,52 @@ func TestThreadHandlesAndStackRelease(t *testing.T) {
 			t.Errorf("add after RunThreads = %d, %v", r, err)
 		}
 	})
+}
+
+// A binary with no assets/ directory beside it must still boot: the sysroot is
+// embedded and unpacked on demand. (Release binaries are single files, and the
+// emulator used to fail on them with "load libc.so: ... no such file".)
+func TestEmbeddedAssets(t *testing.T) {
+	base := t.TempDir()
+	dir, err := unpackAssets(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasSysroot(dir) {
+		t.Fatalf("%s does not hold the sysroot", dir)
+	}
+	// Every embedded file is identical to the one in the repository.
+	n := 0
+	err = filepath.WalkDir("../assets/android", func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel("../assets", p)
+		want, _ := os.ReadFile(p)
+		got, err := os.ReadFile(filepath.Join(dir, rel))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: unpacked copy differs (%v)", rel, err)
+		}
+		n++
+		return nil
+	})
+	if err != nil || n == 0 {
+		t.Fatalf("walked %d asset files: %v", n, err)
+	}
+	// A second call reuses the directory instead of unpacking again.
+	if again, err := unpackAssets(base); err != nil || again != dir {
+		t.Errorf("second unpack = %q, %v; want %q", again, err, dir)
+	}
+	if entries, _ := os.ReadDir(base); len(entries) != 1 {
+		t.Errorf("%d entries left in the cache directory, want 1", len(entries))
+	}
+
+	e, err := New(Config{SOPath: "../examples/native/native.so", AssetRoot: dir, Engine: "interp"})
+	if err != nil {
+		t.Fatalf("boot from the unpacked assets: %v", err)
+	}
+	defer e.Close()
+	if r, err := e.CallSymbol("slen", e.WriteCStringAlloc("embedded")); err != nil || r != 8 {
+		t.Errorf("slen = %d, %v", r, err)
+	}
 }

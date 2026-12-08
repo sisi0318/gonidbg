@@ -44,7 +44,9 @@ import (
 // Config controls how an Emulator boots.
 type Config struct {
 	// AssetRoot is the directory containing android/sdk23/... (bionic libs +
-	// synthetic /proc, properties, tzdata). Empty = auto-locate via Locate("assets").
+	// synthetic /proc, properties, tzdata). Empty = auto-locate via
+	// Locate("assets"); if no such directory is found, the copy embedded in the
+	// binary is unpacked into the user cache directory and used.
 	AssetRoot string
 	// SOPath is an optional "main" shared object to load+init at boot (its
 	// DT_NEEDED dependencies, DT_INIT/init_array, and JNI_OnLoad run). Empty =
@@ -390,6 +392,14 @@ func (e *Emulator) Engine() string { return e.engine }
 func New(cfg Config) (_ *Emulator, err error) {
 	if cfg.AssetRoot == "" {
 		cfg.AssetRoot = Locate("assets")
+		if !hasSysroot(cfg.AssetRoot) {
+			// Nothing usable on disk: fall back to the copy inside the binary.
+			dir, err := embeddedAssetRoot()
+			if err != nil {
+				return nil, fmt.Errorf("no assets/ directory with android/sdk23 found, and unpacking the embedded one failed: %w", err)
+			}
+			cfg.AssetRoot = dir
+		}
 	}
 	engine, err := emu.Resolve(cfg.Engine)
 	if err != nil {
