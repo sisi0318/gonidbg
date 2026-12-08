@@ -4,10 +4,14 @@ package emulator
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"math"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/sisi0318/gonidbg/dvm"
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -341,4 +345,102 @@ func TestLoadLibraryWithoutSectionHeaders(t *testing.T) {
 			t.Errorf("slen(\"hello\") in the stripped library = %d, %v; want 5", r, err)
 		}
 	})
+}
+
+// spinForever is `b .`: a guest that never returns and makes no syscalls, so
+// nothing but an external stop ends it.
+const spinForever = 0x14000000
+
+// A guest call must be stoppable. There used to be no limit at all: a guest
+// loop without syscalls held its goroutine (and its Pool worker) forever.
+func TestCallTimeoutStopsRunawayGuest(t *testing.T) {
+	for _, name := range emu.Available() {
+		t.Run(name, func(t *testing.T) {
+			e, err := New(Config{
+				SOPath: "../examples/native/native.so", AssetRoot: "../assets",
+				Engine: name, CallTimeout: 50 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			spin := writeCode(t, e, spinForever)
+
+			start := time.Now()
+			_, err = e.CallFunc(spin)
+			if !errors.Is(err, ErrCallTimeout) {
+				t.Fatalf("spinning call returned %v, want ErrCallTimeout", err)
+			}
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("timeout took %s", d)
+			}
+			// The emulator is still usable, and a call that finishes in time is
+			// not affected by the limit.
+			if r, err := e.CallSymbol("add", 2, 3); err != nil || r != 5 {
+				t.Errorf("add after a timed-out call = %d, %v", r, err)
+			}
+		})
+	}
+}
+
+func TestCallFuncContextCancel(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		spin := writeCode(t, e, spinForever)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := e.CallFuncContext(ctx, spin); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("spinning call returned %v, want context.DeadlineExceeded", err)
+		}
+		// An already-finished context never starts the guest.
+		if _, err := e.CallFuncContext(ctx, spin); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("call with a dead context returned %v", err)
+		}
+		if r, err := e.CallFuncContext(context.Background(), mustSym(t, e, "add"), 2, 3); err != nil || r != 5 {
+			t.Errorf("add = %d, %v", r, err)
+		}
+	})
+}
+
+// The context given to Pool.Do bounds the guest call, not just the wait for a
+// worker, and the worker is usable again afterwards.
+func TestPoolContextBoundsGuestCall(t *testing.T) {
+	p, err := NewPool(1, Config{SOPath: "../examples/native/native.so", AssetRoot: "../assets", Engine: "interp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = p.Do(ctx, func(e *Emulator) error {
+		buf := make([]byte, 4)
+		binary.LittleEndian.PutUint32(buf, spinForever)
+		addr := e.Alloc(0x1000, ProtAll)
+		if err := e.WriteBytes(addr, buf); err != nil {
+			return err
+		}
+		_, err := e.CallFunc(addr)
+		return err
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Do returned %v, want context.DeadlineExceeded", err)
+	}
+	err = p.Do(context.Background(), func(e *Emulator) error {
+		r, err := e.CallSymbol("add", 2, 3)
+		if err == nil && r != 5 {
+			err = fmt.Errorf("add = %d", r)
+		}
+		return err
+	})
+	if err != nil {
+		t.Errorf("worker after a cancelled call: %v", err)
+	}
+}
+
+func mustSym(t *testing.T, e *Emulator, name string) uint64 {
+	t.Helper()
+	a, ok := e.Sym(name)
+	if !ok {
+		t.Fatalf("symbol %q not found", name)
+	}
+	return a
 }

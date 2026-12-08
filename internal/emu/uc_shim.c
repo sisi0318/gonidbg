@@ -457,6 +457,14 @@ uc_err ucs_emu_start(ucs_engine *e, uint64_t b, uint64_t u, uint64_t t, size_t c
 	ucs_run(e,&c); return c.ret;
 }
 uc_err ucs_emu_stop(ucs_engine *e){
+#if defined(_WIN32)
+	// A stop from another thread (a timeout or cancellation watchdog) must not
+	// go through the command pump: the pump is busy with the very uc_emu_start
+	// it is meant to interrupt, so the request would wait behind it until the
+	// guest finished on its own. uc_emu_stop only raises the exit request and
+	// is what unicorn's own timeout thread calls, so call it directly.
+	if (GetCurrentThreadId() != e->tid) return P_stop(e->uc);
+#endif
 	ucs_cmd c; memset(&c,0,sizeof(c)); c.op=OP_STOP;
 	ucs_run(e,&c); return c.ret;
 }

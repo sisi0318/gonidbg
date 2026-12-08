@@ -20,14 +20,18 @@
 package emulator
 
 import (
+	"context"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/sisi0318/gonidbg/dvm"
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -95,6 +99,11 @@ type Config struct {
 	// RandSeed, if non-zero, pins getrandom to a ChaCha8 stream seeded with it
 	// instead of host entropy. Leave zero for real randomness.
 	RandSeed int64
+	// CallTimeout, if positive, is the longest a top-level guest call (CallFunc,
+	// CallSymbol, CallNative*, an initializer, JNI_OnLoad) may run before
+	// emulation is stopped and the call fails with ErrCallTimeout. Zero means no
+	// limit: a guest that loops forever then never returns.
+	CallTimeout time.Duration
 }
 
 const defaultPid = 28859
@@ -192,6 +201,12 @@ type Emulator struct {
 	// on every mutation and is never reused — linkSeq only counts up — so
 	// Restore can tell in O(1) whether that state moved since a snapshot.
 	linkGen, linkSeq uint64
+	// interrupt holds why the watchdog stopped the top-level call in progress
+	// (context cancelled, CallTimeout elapsed); nil while nothing fired.
+	interrupt atomic.Pointer[error]
+	// leaseCtx bounds every call on a Pool worker to the context it was
+	// acquired with. nil outside a lease.
+	leaseCtx context.Context
 
 	jniEnv       uint64         // guest JNIEnv* (points to a stub function table)
 	javaVM       uint64         // guest JavaVM*
@@ -880,10 +895,91 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 	}
 }
 
+// ErrCallTimeout is returned (wrapped) by a guest call that ran longer than
+// Config.CallTimeout.
+var ErrCallTimeout = errors.New("guest call timed out")
+
 // CallFunc invokes guest code at addr with any number of integer/pointer args
 // (X0..X7, spilling args[8:] onto a 16-byte-aligned AAPCS64 stack frame),
 // returning X0. LR is set to a sentinel so emulation stops cleanly on return.
+//
+// The call is bounded by Config.CallTimeout and, on a Pool worker, by the
+// context the worker was acquired with. Use CallFuncContext to pass a context
+// directly.
 func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
+	return e.callFunc(e.leaseCtx, addr, args)
+}
+
+// CallFuncContext is CallFunc with a context: when ctx is cancelled or its
+// deadline passes while the guest is still running, emulation is stopped and
+// the call returns an error wrapping ctx.Err(). Guest state is then wherever
+// execution happened to be; Restore a snapshot (or discard the emulator) before
+// relying on it again.
+func (e *Emulator) CallFuncContext(ctx context.Context, addr uint64, args ...uint64) (uint64, error) {
+	return e.callFunc(ctx, addr, args)
+}
+
+// interrupted reports why the watchdog stopped the call in progress, or nil.
+func (e *Emulator) interrupted() error {
+	if p := e.interrupt.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// armWatchdog starts the goroutine that stops the engine when ctx ends or
+// Config.CallTimeout elapses. It returns nil when there is nothing to watch;
+// otherwise the returned function must be called once the run is over — it
+// waits for the goroutine, so a late Stop cannot leak into the next call, and
+// reports the cause if the watchdog fired.
+func (e *Emulator) armWatchdog(ctx context.Context) (disarm func() error, err error) {
+	var done <-chan struct{}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		done = ctx.Done()
+	}
+	timeout := e.cfg.CallTimeout
+	if done == nil && timeout <= 0 {
+		return nil, nil
+	}
+	e.interrupt.Store(nil)
+	var timer *time.Timer
+	var expired <-chan time.Time
+	if timeout > 0 {
+		timer = time.NewTimer(timeout)
+		expired = timer.C
+	}
+	be := e.be
+	quit, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		var cause error
+		select {
+		case <-quit:
+			return
+		case <-done:
+			cause = ctx.Err()
+		case <-expired:
+			cause = fmt.Errorf("%w after %s", ErrCallTimeout, timeout)
+		}
+		e.interrupt.Store(&cause)
+		_ = be.Stop()
+	}()
+	return func() error {
+		close(quit)
+		<-exited
+		if timer != nil {
+			timer.Stop()
+		}
+		cause := e.interrupted()
+		e.interrupt.Store(nil)
+		return cause
+	}, nil
+}
+
+func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (ret uint64, err error) {
 	if e.closed() {
 		return 0, errClosed
 	}
@@ -893,16 +989,39 @@ func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
 		// sentinel and overwrites LR (and every caller-saved register), so
 		// without this the outer call would "return" the moment the callback
 		// finished, silently skipping the rest of the guest function.
-		ctx, err := e.be.SaveContext()
+		if cause := e.interrupted(); cause != nil {
+			return 0, fmt.Errorf("call @0x%x: %w", addr, cause)
+		}
+		saved, err := e.be.SaveContext()
 		if err != nil {
 			return 0, fmt.Errorf("nested call @0x%x: save context: %w", addr, err)
 		}
 		savedSC := e.scCount
 		defer func() {
-			_ = e.be.RestoreContext(ctx)
-			_ = ctx.Free()
+			_ = e.be.RestoreContext(saved)
+			_ = saved.Free()
 			e.scCount = savedSC
+			// Starting the nested run cleared any stop request aimed at the outer
+			// one; if the watchdog fired meanwhile, ask again.
+			if e.interrupted() != nil {
+				_ = e.be.Stop()
+			}
 		}()
+	} else {
+		// (Not named err: the deferred function below must see the result.)
+		disarm, armErr := e.armWatchdog(ctx)
+		if armErr != nil {
+			return 0, fmt.Errorf("call @0x%x: %w", addr, armErr)
+		}
+		if disarm != nil {
+			defer func() {
+				// A call that still returned normally beat the watchdog; keep
+				// its result.
+				if cause := disarm(); cause != nil && err != nil {
+					ret, err = 0, fmt.Errorf("call @0x%x: %w", addr, cause)
+				}
+			}()
+		}
 	}
 	e.callDepth++
 	defer func() { e.callDepth-- }()
@@ -933,37 +1052,41 @@ func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
 		regArgs = regArgs[:8]
 	}
 	e.scCount = 0
-	if fc, ok := e.be.(emu.FastCaller); ok {
-		x0, pc, err := fc.FastCall(addr, sentinel, regArgs)
-		if err != nil {
-			return 0, fmt.Errorf("emu_start @0x%x: %w", addr, err)
-		}
-		if pc != sentinel {
-			if e.kctx.Exited {
-				return 0, fmt.Errorf("call @0x%x: guest exited (code %d) before returning", addr, e.kctx.ExitCode)
-			}
-			return 0, fmt.Errorf("call @0x%x: stopped at 0x%x, not the return sentinel", addr, pc)
-		}
-		return x0, nil
-	}
-	for i, a := range regArgs {
-		if err := e.be.RegWrite(emu.RegX0+emu.Reg(i), a); err != nil {
-			return 0, err
-		}
-	}
-	if err := e.be.RegWrite(emu.RegLR, sentinel); err != nil {
-		return 0, err
-	}
-	if err := e.be.Start(addr, sentinel); err != nil {
+	x0, pc, err := e.runGuest(addr, regArgs)
+	if err != nil {
 		return 0, fmt.Errorf("emu_start @0x%x: %w", addr, err)
 	}
-	if pc, err := e.be.RegRead(emu.RegPC); err == nil && pc != sentinel {
+	if pc != sentinel {
 		if e.kctx.Exited {
 			return 0, fmt.Errorf("call @0x%x: guest exited (code %d) before returning", addr, e.kctx.ExitCode)
 		}
 		return 0, fmt.Errorf("call @0x%x: stopped at 0x%x, not the return sentinel", addr, pc)
 	}
-	return e.be.RegRead(emu.RegX0)
+	return x0, nil
+}
+
+// runGuest runs guest code at addr with regArgs in X0.. and LR on the sentinel,
+// and reports X0 and the PC execution stopped at.
+func (e *Emulator) runGuest(addr uint64, regArgs []uint64) (x0, pc uint64, err error) {
+	if fc, ok := e.be.(emu.FastCaller); ok {
+		return fc.FastCall(addr, sentinel, regArgs)
+	}
+	for i, a := range regArgs {
+		if err := e.be.RegWrite(emu.RegX0+emu.Reg(i), a); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := e.be.RegWrite(emu.RegLR, sentinel); err != nil {
+		return 0, 0, err
+	}
+	if err := e.be.Start(addr, sentinel); err != nil {
+		return 0, 0, err
+	}
+	if pc, err = e.be.RegRead(emu.RegPC); err != nil {
+		return 0, 0, err
+	}
+	x0, err = e.be.RegRead(emu.RegX0)
+	return x0, pc, err
 }
 
 // CallSymbol calls an exported function by name (supports >8 integer args).

@@ -140,11 +140,16 @@ func (l *Lease) Release() {
 		return
 	}
 	l.released = true
+	if l.worker != nil && l.worker.emu != nil {
+		l.worker.emu.leaseCtx = nil
+	}
 	l.pool.putWorker(l.worker)
 	l.worker = nil
 }
 
 // Acquire checks out a pristine worker, respecting ctx cancellation/deadline.
+// ctx stays attached to the worker until Release: guest calls made on it are
+// stopped, and fail with ctx.Err(), if ctx ends while they run.
 // Always call Lease.Release() when done (or prefer Pool.Do).
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 	if p.isClosed() {
@@ -180,11 +185,15 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 		}
 	}
 	w.dirty = true
+	// The same context that bounded the wait bounds the work: if it ends while
+	// the guest is running, the call is stopped instead of holding the worker.
+	w.emu.leaseCtx = ctx
 	return &Lease{pool: p, worker: w}, nil
 }
 
 // Do acquires a pristine worker, runs fn(e), and releases the worker back to
-// the pool even if fn errors or panics.
+// the pool even if fn errors or panics. ctx bounds both the wait for a worker
+// and the guest calls fn makes on it (see Acquire).
 func (p *Pool) Do(ctx context.Context, fn func(e *Emulator) error) (err error) {
 	lease, err := p.Acquire(ctx)
 	if err != nil {
