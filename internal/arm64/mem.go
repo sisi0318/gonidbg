@@ -115,8 +115,15 @@ type Memory struct {
 	whooks  []*memHook
 
 	trackDirty bool
-	snapGen    uint64
-	dirtyVPNs  []uint64
+	// snapGen identifies the snapshot dirtyVPNs is relative to; snapSeq hands out
+	// those identities and only ever counts up. They are separate because
+	// RestorePages rewinds snapGen to an older snapshot: numbering new snapshots
+	// from snapGen would then reuse a number a live snapshot already holds, and
+	// restoring that one would take the dirty-page fast path against the wrong
+	// baseline.
+	snapGen   uint64
+	snapSeq   uint64
+	dirtyVPNs []uint64
 
 	pc *uint64 // the CPU's PC, for fault reports
 }
@@ -418,7 +425,8 @@ func (m *Memory) SnapshotPages() *MemSnapshot {
 			}
 		}
 	}
-	m.snapGen++
+	m.snapSeq++
+	m.snapGen = m.snapSeq
 	m.trackDirty = true
 	m.dirtyVPNs = m.dirtyVPNs[:0]
 	m.flushTLB()
