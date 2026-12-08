@@ -444,3 +444,37 @@ func mustSym(t *testing.T, e *Emulator, name string) uint64 {
 	}
 	return a
 }
+
+// Pool.Close must release goroutines blocked in Acquire. They used to wait
+// forever: Close frees the workers instead of returning them to the channel.
+func TestPoolCloseWakesBlockedAcquire(t *testing.T) {
+	p, err := NewPool(1, Config{SOPath: "../examples/native/native.so", AssetRoot: "../assets", Engine: "interp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := make(chan error, 1)
+	go func() {
+		_, err := p.Acquire(context.Background())
+		blocked <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let it reach the select
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	select {
+	case err := <-blocked:
+		if err == nil {
+			t.Error("Acquire on a closed pool returned a lease")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Acquire is still blocked after Pool.Close")
+	}
+	if _, err := p.Acquire(context.Background()); err == nil {
+		t.Error("Acquire after Close succeeded")
+	}
+}

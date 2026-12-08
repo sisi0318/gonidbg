@@ -20,6 +20,7 @@ type Pool struct {
 	cfg    Config
 	initFn func(*Emulator) error
 	ch     chan *poolWorker
+	done   chan struct{} // closed by Close; wakes goroutines waiting in Acquire
 	size   int
 
 	mu     sync.Mutex
@@ -58,6 +59,7 @@ func NewPool(size int, cfg Config, initFn func(*Emulator) error) (*Pool, error) 
 		cfg:    cfg,
 		initFn: initFn,
 		ch:     make(chan *poolWorker, size),
+		done:   make(chan struct{}),
 		size:   size,
 	}
 	workers := make([]*poolWorker, 0, size)
@@ -158,6 +160,10 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 	var w *poolWorker
 	select {
 	case w = <-p.ch:
+	case <-p.done:
+		// Close does not put workers back, so without this a goroutine waiting
+		// here with a context that never ends would wait forever.
+		return nil, errPoolClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -208,10 +214,9 @@ func (p *Pool) Do(ctx context.Context, fn func(e *Emulator) error) (err error) {
 			panic(r)
 		}
 		if err != nil {
+			// The worker stays in the pool: the Restore before its next lease
+			// rewinds whatever the failed call left behind, exit latch included.
 			p.errors.Add(1)
-			if exited, _ := lease.Emu().GuestExited(); exited {
-				// Restore rewinds GuestExited cleanly, so keep worker warm.
-			}
 		}
 		lease.Release()
 	}()
@@ -270,6 +275,7 @@ func (p *Pool) Close() error {
 		return nil
 	}
 	p.closed = true
+	close(p.done)
 	p.mu.Unlock()
 
 	for {
