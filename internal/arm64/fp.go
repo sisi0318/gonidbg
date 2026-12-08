@@ -581,12 +581,43 @@ func opFP3(c *CPU, i *inst) {
 // fma is a fused multiply-add: one rounding, as FMADD requires.
 func fma(a, b, acc float64, o fpOps) float64 {
 	if o.sz == 4 {
-		// float32 FMA: math.FMA of the widened operands is exactly rounded in
-		// float64, and float64 carries more than 2*24+2 bits, so narrowing the
-		// result afterwards does not double-round.
-		return nanFix(float64(float32(math.FMA(a, b, acc))), acc, a, b)
+		return nanFix(fma32(a, b, acc), acc, a, b)
 	}
 	return nanFix(math.FMA(a, b, acc), acc, a, b)
+}
+
+// fma32 returns a*b + c rounded once to float32, for operands that are exact
+// float32 values (as widened single-precision registers are).
+//
+// Rounding the float64 FMA result to float32 afterwards is not enough: a*b + c
+// is not exact in float64 when c is far below the product, and if the float64
+// rounding lands exactly on a float32 tie the second rounding goes the wrong
+// way (1.00024414 * 1.00024414 + 2^-80 is the canonical case). Instead the
+// product, whose two 24-bit significands fit float64 exactly, is added to c
+// with round-to-odd: when the sum is inexact its last bit is forced to 1,
+// which keeps it off every float32 tie, so the final narrowing rounds exactly
+// as a direct rounding of the true result would (53 >= 24 + 2 bits).
+func fma32(a, b, c float64) float64 {
+	p := a * b
+	s := p + c
+	if math.IsInf(s, 0) || math.IsNaN(s) {
+		return float64(float32(s))
+	}
+	// TwoSum: e is exactly (p + c) - s.
+	bv := s - p
+	e := (p - (s - bv)) + (c - bv)
+	if e != 0 {
+		if bits := math.Float64bits(s); bits&1 == 0 {
+			// Step to the neighbouring float64 on the side of the true sum.
+			if (e > 0) == (s > 0) {
+				bits++
+			} else {
+				bits--
+			}
+			s = math.Float64frombits(bits)
+		}
+	}
+	return float64(float32(s))
 }
 
 // ---- FP <-> integer --------------------------------------------------------
@@ -697,21 +728,29 @@ func opFcvtToInt(c *CPU, i *inst) {
 	c.PC += 4
 }
 
-func opCvtfFromInt(c *CPU, i *inst) {
-	var v float64
-	if i.imm2 == 0 { // signed
-		if i.sh == 1 {
-			v = float64(int64(c.R[i.rn]))
-		} else {
-			v = float64(int32(c.R[i.rn]))
-		}
-	} else {
-		if i.sh == 1 {
-			v = float64(c.R[i.rn])
-		} else {
-			v = float64(uint32(c.R[i.rn]))
-		}
+// intToFP converts an integer register value to floating point with a single
+// rounding and returns it widened to float64. A 64-bit integer does not always
+// fit float64, so a single-precision result has to be rounded from the integer
+// directly: going through float64 first rounds twice and is off by one ulp
+// whenever the first rounding lands on a float32 tie.
+func intToFP(x uint64, unsigned, is64, single bool) float64 {
+	switch {
+	case !is64 && unsigned:
+		return float64(uint32(x))
+	case !is64:
+		return float64(int32(x))
+	case single && unsigned:
+		return float64(float32(x))
+	case single:
+		return float64(float32(int64(x)))
+	case unsigned:
+		return float64(x)
 	}
+	return float64(int64(x))
+}
+
+func opCvtfFromInt(c *CPU, i *inst) {
+	v := intToFP(c.R[i.rn], i.imm2 != 0, i.sh == 1, i.sz == ftSingle)
 	c.V[i.rd] = Vec{fpTypes[i.sz].put(v), 0}
 	c.PC += 4
 }
@@ -775,20 +814,9 @@ func decodeFPFixed(in *inst, raw uint32) {
 }
 
 func opCvtfFixed(c *CPU, i *inst) {
-	var v float64
-	if i.imm2 == 0 {
-		if i.sh == 1 {
-			v = float64(int64(c.R[i.rn]))
-		} else {
-			v = float64(int32(c.R[i.rn]))
-		}
-	} else {
-		if i.sh == 1 {
-			v = float64(c.R[i.rn])
-		} else {
-			v = float64(uint32(c.R[i.rn]))
-		}
-	}
+	// Scaling by a power of two afterwards is exact, so the one rounding in
+	// intToFP is the only one.
+	v := intToFP(c.R[i.rn], i.imm2 != 0, i.sh == 1, i.sz == ftSingle)
 	v /= math.Ldexp(1, int(i.imm))
 	c.V[i.rd] = Vec{fpTypes[i.sz].put(v), 0}
 	c.PC += 4
