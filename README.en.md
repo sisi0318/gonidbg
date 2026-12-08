@@ -184,7 +184,7 @@ go run ./cmd/loadplan examples/native/native.so           # PT_LOAD segment plan
 
 ```go
 e, err := emulator.New(emulator.Config{
-	SOPath:      "libtarget.so", // Auto-locates assets/, loads DT_NEEDED, runs init_array & JNI_OnLoad
+	SOPath:      "libtarget.so", // Auto-locates assets/ (or unpacks the copy embedded in the binary), loads DT_NEEDED, runs init_array & JNI_OnLoad
 	DexPath:     "app.apk",      // Optional: load multi-DEX APK or classes.dex metadata
 	ProcessName: "com.example.app",
 })
@@ -276,6 +276,8 @@ err = pool.Do(ctx, func(e *emulator.Emulator) error {
 	return nil
 })
 ```
+
+`ctx` bounds the work as well as the wait: when it ends, the guest call in progress is stopped and returns `ctx.Err()`, and the worker is rewound before its next lease as usual. Outside a pool, use `e.CallFuncContext(ctx, addr, args...)`, or set `Config.CallTimeout` to give every top-level call the same limit (it fails with `emulator.ErrCallTimeout`). `Config.MaxSyscalls` is the per-call syscall budget (default 200000; negative for no limit).
 
 ### 4. Function Replacement, Inline Hooks, VFS & Properties
 
@@ -376,6 +378,7 @@ BenchmarkLoadStore-24              189991320         3.21 ns/op      0 B/op     
 | `emulator.traceCode` | `e.Trace(lo, hi)` or `e.TraceWith(w, emulator.TraceConfig{Disasm: true})` |
 | `emulator.attach()` console debugger | `dbg, _ := e.NewDebugger(); dbg.BreakSymbol("...")` or CLI `-debug` |
 | Context save/restore & worker pool | `e.Snapshot()` + `e.Restore(snap)`, or `emulator.NewPool(size, cfg, initFn)` |
+| Call timeout & cancellation | `Config.CallTimeout`, `e.CallFuncContext(ctx, addr, ...)`, `pool.Do(ctx, fn)` |
 
 ---
 

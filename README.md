@@ -189,7 +189,7 @@ go run ./cmd/loadplan examples/native/native.so           # 打印 PT_LOAD 段�
 
 ```go
 e, err := emulator.New(emulator.Config{
-	SOPath:      "libtarget.so", // 自动定位 assets/，按依赖顺序运行 DT_NEEDED + init_array + JNI_OnLoad
+	SOPath:      "libtarget.so", // 自动定位 assets/（找不到时解包二进制内嵌的副本），按依赖顺序运行 DT_NEEDED + init_array + JNI_OnLoad
 	DexPath:     "app.apk",      // 可选：直接加载 APK (classes*.dex) 或单文件 classes.dex
 	ProcessName: "com.example.app",
 })
@@ -282,6 +282,8 @@ err = pool.Do(ctx, func(e *emulator.Emulator) error {
 	return nil
 })
 ```
+
+`ctx` 同时约束排队和执行：截止时间到了，正在运行的 guest 调用会被停止并返回 `ctx.Err()`，该 worker 在下次租用前照常回滚。不使用池时可以调用 `e.CallFuncContext(ctx, addr, args...)`，或者设置 `Config.CallTimeout` 给每次顶层调用一个统一上限（超时返回 `emulator.ErrCallTimeout`）。`Config.MaxSyscalls` 是单次调用的系统调用预算（默认 200000，负数表示不限）。
 
 ### 4. 函数替换、内联 Hook、VFS 文件与系统属性
 
@@ -382,6 +384,7 @@ BenchmarkLoadStore-24              189991320         3.21 ns/op      0 B/op     
 | `emulator.traceCode` | `e.Trace(lo, hi)` 或 `e.TraceWith(w, emulator.TraceConfig{Disasm: true})` |
 | `emulator.attach()` 断点调试器 | `dbg, _ := e.NewDebugger(); dbg.BreakSymbol("...");` 或 CLI `-debug` |
 | 上下文保存恢复 + 实例池服务 | `e.Snapshot()` + `e.Restore(snap)`，或直接使用 `emulator.NewPool(size, cfg, initFn)` |
+| 调用超时与取消 | `Config.CallTimeout`、`e.CallFuncContext(ctx, addr, ...)`、`pool.Do(ctx, fn)` |
 
 ---
 
