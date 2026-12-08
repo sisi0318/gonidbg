@@ -35,6 +35,9 @@ config.json
 *.txt
 *.bin
 *.log
+# ...except the research sources behind internal/arm64/PERF.md, which are kept
+# as .txt only so the Go tool does not build them.
+!/internal/arm64/testdata/*.txt
 
 /traces/**
 

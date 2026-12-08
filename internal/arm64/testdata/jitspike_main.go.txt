@@ -1,0 +1,108 @@
+//go:build amd64
+
+// Feasibility spike: can a pure-Go build (CGO_ENABLED=0, no C toolchain)
+// allocate executable memory, emit x86-64 machine code at run time, and call
+// it safely alongside Go's garbage collector and preemption?
+//
+// This is the one unknown that decides whether the interpreter's 4.6x gap to
+// dynarmic is closable at all. Measurement so far: ~75% of interpreter time is
+// indirect-branch dispatch, the pair distribution of real code is too flat for
+// fusion to remove more than ~25% of it, so native code generation is the only
+// remaining lever.
+//
+//	go run ./scratch/jitspike
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"unsafe"
+)
+
+func enter(code uintptr, state *uint64) uint64
+
+// execMem returns a writable, executable region of n bytes.
+func execMem(n int) ([]byte, error) { return allocExec(n) }
+
+// emit builds a function that translates a toy three-instruction guest block,
+// in the shape a real AArch64 -> x86-64 translator would: guest registers live
+// in a state array addressed through DI, and the block is a straight line with
+// no dispatch between instructions.
+//
+//	guest: add x0, x0, #1 ; add x0, x0, x1 ; ret
+//
+// becomes
+//
+//	mov  rax, [rdi+0]      ; x0
+//	add  rax, 1
+//	add  rax, [rdi+8]      ; x1
+//	mov  [rdi+0], rax
+//	ret
+func emit(buf []byte) int {
+	code := []byte{
+		0x48, 0x8B, 0x47, 0x00, // mov rax, [rdi+0]
+		0x48, 0x83, 0xC0, 0x01, // add rax, 1
+		0x48, 0x03, 0x47, 0x08, // add rax, [rdi+8]
+		0x48, 0x89, 0x47, 0x00, // mov [rdi+0], rax
+		0xC3, // ret
+	}
+	return copy(buf, code)
+}
+
+func main() {
+	mem, err := execMem(4096)
+	if err != nil {
+		fmt.Println("FAIL: could not allocate executable memory:", err)
+		os.Exit(1)
+	}
+	n := emit(mem)
+	fmt.Printf("emitted %d bytes of x86-64 at %p\n", n, &mem[0])
+
+	// guest register file: x0 = 40, x1 = 2  ->  (40 + 1) + 2 = 43
+	state := make([]uint64, 32)
+	state[0], state[1] = 40, 2
+
+	ret := enter(uintptr(unsafe.Pointer(&mem[0])), &state[0])
+	fmt.Printf("generated code returned %d, state[0] = %d (want 43)\n", ret, state[0])
+	if state[0] != 43 {
+		fmt.Println("FAIL: wrong result")
+		os.Exit(1)
+	}
+
+	// Hammer it while the GC runs and goroutines are preempted: the risk with
+	// calling unknown machine code from Go is that a GC scan or an async
+	// preemption signal lands inside it.
+	done := make(chan bool)
+	for g := 0; g < 4; g++ {
+		go func() {
+			for i := 0; i < 200000; i++ {
+				st := make([]uint64, 32)
+				st[0], st[1] = uint64(i), 2
+				if got := enter(uintptr(unsafe.Pointer(&mem[0])), &st[0]); got != uint64(i)+3 {
+					fmt.Printf("FAIL: got %d want %d\n", got, uint64(i)+3)
+					os.Exit(1)
+				}
+				if i%1000 == 0 {
+					runtime.GC()
+				}
+			}
+			done <- true
+		}()
+	}
+	for g := 0; g < 4; g++ {
+		<-done
+	}
+	fmt.Println("OK: 800k calls across 4 goroutines with forced GCs, no corruption")
+
+	// Measure the call overhead, which is what a block-at-a-time JIT would pay
+	// per block rather than per instruction.
+	const iters = 5000000
+	st := make([]uint64, 32)
+	t := nanotime()
+	for i := 0; i < iters; i++ {
+		enter(uintptr(unsafe.Pointer(&mem[0])), &st[0])
+	}
+	d := nanotime() - t
+	fmt.Printf("entry overhead: %.2f ns per call into generated code\n", float64(d)/iters)
+}

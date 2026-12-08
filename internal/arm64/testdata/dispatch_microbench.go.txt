@@ -1,0 +1,389 @@
+// Microbenchmarks for the floor of each dispatch strategy available in pure
+// Go. The interpreter currently costs ~1.5 ns/instruction before any real work,
+// and ~63% of its total time is this overhead, so the question is how much of
+// the floor is irreducible.
+package dispatch
+
+import (
+	"fmt"
+	"testing"
+)
+
+const n = 1024
+
+type inst struct {
+	fn   func(*state, *inst)
+	imm  uint64
+	a, b uint8
+}
+
+type state struct {
+	r  [32]uint64
+	pc uint64
+}
+
+func add(s *state, i *inst) { s.r[i.a] = s.r[i.b] + i.imm; s.pc += 4 }
+
+//  1. An indirect call through a slice, and nothing else: the floor of any
+//     threaded design in Go, block-based or not.
+func BenchmarkIndirectCall(b *testing.B) {
+	code := make([]inst, n)
+	for i := range code {
+		code[i] = inst{fn: add, imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := range code {
+			code[k].fn(s, &code[k])
+			i++
+			if i >= b.N {
+				return
+			}
+		}
+	}
+}
+
+//  2. The same, with the loop bookkeeping the real interpreter carries: a PC
+//     check, an alignment and fetch-cache test, a hook test and a retire count.
+func BenchmarkIndirectCallWithBookkeeping(b *testing.B) {
+	code := make([]inst, n)
+	for i := range code {
+		code[i] = inst{fn: add, imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	s := &state{pc: 0x10000}
+	var hooks []func()
+	icount := uint64(0)
+	fetchVPN := uint64(0x10)
+	b.ResetTimer()
+	for {
+		pc := s.pc
+		if pc == 0 || icount >= uint64(b.N) {
+			return
+		}
+		if (pc&3)|((pc>>12)^fetchVPN) != 0 {
+			fetchVPN = pc >> 12
+		}
+		if len(hooks) != 0 {
+			hooks[0]()
+		}
+		in := &code[(pc>>2)&(n-1)]
+		if in.fn == nil {
+			continue
+		}
+		in.fn(s, in)
+		icount++
+	}
+}
+
+//  3. A direct (non-indirect) call in a loop, for reference: what the branch
+//     predictor can do when the target never changes.
+func BenchmarkDirectCall(b *testing.B) {
+	code := make([]inst, n)
+	for i := range code {
+		code[i] = inst{imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := range code {
+			add(s, &code[k])
+			i++
+			if i >= b.N {
+				return
+			}
+		}
+	}
+}
+
+//  4. A switch on an opcode byte instead of a function pointer: the other
+//     classic interpreter shape. Go compiles a dense switch to a jump table, so
+//     this is one indirect branch too, but with no call frame.
+type sinst struct {
+	op   uint8
+	a, b uint8
+	imm  uint64
+}
+
+func BenchmarkSwitchDispatch(b *testing.B) {
+	code := make([]sinst, n)
+	for i := range code {
+		code[i] = sinst{op: uint8(i % 8), imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := range code {
+			in := &code[k]
+			switch in.op {
+			case 0:
+				s.r[in.a] = s.r[in.b] + in.imm
+			case 1:
+				s.r[in.a] = s.r[in.b] - in.imm
+			case 2:
+				s.r[in.a] = s.r[in.b] | in.imm
+			case 3:
+				s.r[in.a] = s.r[in.b] & in.imm
+			case 4:
+				s.r[in.a] = s.r[in.b] ^ in.imm
+			case 5:
+				s.r[in.a] = s.r[in.b] << (in.imm & 63)
+			case 6:
+				s.r[in.a] = s.r[in.b] >> (in.imm & 63)
+			case 7:
+				s.r[in.a] = s.r[in.b] * in.imm
+			}
+			i++
+			if i >= b.N {
+				return
+			}
+		}
+	}
+}
+
+//  5. Fused pairs: one call doing the work of two instructions, with the
+//     intermediate value staying in a local.
+func addadd(s *state, i *inst) {
+	v := s.r[i.b] + i.imm
+	s.r[i.a] = v + i.imm
+	s.pc += 8
+}
+
+func BenchmarkFusedPairs(b *testing.B) {
+	code := make([]inst, n)
+	for i := range code {
+		code[i] = inst{fn: addadd, imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	s := &state{}
+	b.ResetTimer()
+	// b.N counts guest instructions, so each call retires two
+	for i := 0; i < b.N; {
+		for k := range code {
+			code[k].fn(s, &code[k])
+			i += 2
+			if i >= b.N {
+				return
+			}
+		}
+	}
+}
+
+// --- the real question: indirect-branch prediction -------------------------
+//
+// A threaded interpreter has ONE indirect call site with many targets, so the
+// CPU must predict it from global history. That works in a tight loop and
+// fails on varied code, which is where the 4x gap measured in the real
+// interpreter comes from. Replicating the dispatch site gives each one its own
+// predictor state; unrolling by K is the pure-Go way to do that, since Go has
+// no computed goto and no guaranteed tail calls.
+
+const poolN = 16
+
+func mkPool() []func(*state, *inst) {
+	return []func(*state, *inst){
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] + i.imm },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] - i.imm },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] | i.imm },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] & i.imm },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] ^ i.imm },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] << 1 },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] >> 1 },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] * 3 },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] + 7 },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] - 7 },
+		func(s *state, i *inst) { s.r[i.a] = ^s.r[i.b] },
+		func(s *state, i *inst) { s.r[i.a] = -s.r[i.b] },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] >> 3 },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] << 3 },
+		func(s *state, i *inst) { s.r[i.a] = s.r[i.b] ^ 0xff },
+	}
+}
+
+// varied builds a code array whose handler order is unpredictable.
+func varied(size int) []inst {
+	pool := mkPool()
+	code := make([]inst, size)
+	s := uint32(12345)
+	for i := range code {
+		s = s*1664525 + 1013904223
+		code[i] = inst{fn: pool[(s>>16)%poolN], imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	return code
+}
+
+// One dispatch site, varied order: the shape the interpreter has today.
+func BenchmarkVariedSites1(b *testing.B) {
+	code := varied(1 << 14)
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := range code {
+			code[k].fn(s, &code[k])
+		}
+		i += len(code)
+	}
+}
+
+// Two dispatch sites, unrolled.
+func BenchmarkVariedSites2(b *testing.B) {
+	code := varied(1 << 14)
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := 0; k < len(code); k += 2 {
+			code[k].fn(s, &code[k])
+			code[k+1].fn(s, &code[k+1])
+		}
+		i += len(code)
+	}
+}
+
+// Four dispatch sites, unrolled.
+func BenchmarkVariedSites4(b *testing.B) {
+	code := varied(1 << 14)
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := 0; k < len(code); k += 4 {
+			code[k].fn(s, &code[k])
+			code[k+1].fn(s, &code[k+1])
+			code[k+2].fn(s, &code[k+2])
+			code[k+3].fn(s, &code[k+3])
+		}
+		i += len(code)
+	}
+}
+
+// Eight dispatch sites, unrolled.
+func BenchmarkVariedSites8(b *testing.B) {
+	code := varied(1 << 14)
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := 0; k < len(code); k += 8 {
+			for d := 0; d < 8; d++ {
+				_ = d
+			}
+			code[k].fn(s, &code[k])
+			code[k+1].fn(s, &code[k+1])
+			code[k+2].fn(s, &code[k+2])
+			code[k+3].fn(s, &code[k+3])
+			code[k+4].fn(s, &code[k+4])
+			code[k+5].fn(s, &code[k+5])
+			code[k+6].fn(s, &code[k+6])
+			code[k+7].fn(s, &code[k+7])
+		}
+		i += len(code)
+	}
+}
+
+// For reference: the same varied order through a switch, one site.
+func BenchmarkVariedSwitch(b *testing.B) {
+	code := make([]sinst, 1<<14)
+	st := uint32(12345)
+	for i := range code {
+		st = st*1664525 + 1013904223
+		code[i] = sinst{op: uint8((st >> 16) % 8), imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+	}
+	s := &state{}
+	b.ResetTimer()
+	for i := 0; i < b.N; {
+		for k := range code {
+			in := &code[k]
+			switch in.op {
+			case 0:
+				s.r[in.a] = s.r[in.b] + in.imm
+			case 1:
+				s.r[in.a] = s.r[in.b] - in.imm
+			case 2:
+				s.r[in.a] = s.r[in.b] | in.imm
+			case 3:
+				s.r[in.a] = s.r[in.b] & in.imm
+			case 4:
+				s.r[in.a] = s.r[in.b] ^ in.imm
+			case 5:
+				s.r[in.a] = s.r[in.b] << 1
+			case 6:
+				s.r[in.a] = s.r[in.b] >> 1
+			case 7:
+				s.r[in.a] = s.r[in.b] * 3
+			}
+		}
+		i += len(code)
+	}
+}
+
+// How much does removing a fraction of the dispatches buy, on varied code?
+// The real workload's consecutive-handler-pair distribution is flat: 2739
+// distinct pairs, the most common only 2.8%, the top 24 together 39.6% of
+// instructions. Hand-writing fused handlers for the top N patterns removes
+// roughly that fraction of dispatches, so this measures the payoff directly.
+//
+// The fused handlers come from a pool of eight, not one, because real fusion
+// would cover many different patterns -- collapsing to a single fused handler
+// would make the sequence artificially predictable and overstate the win.
+func BenchmarkFusionCoverage(b *testing.B) {
+	pool := mkPool()
+	fusedPool := []func(*state, *inst){
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] + i.imm) ^ 0xff },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] - i.imm) | 1 },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] | i.imm) >> 1 },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] & i.imm) << 1 },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] ^ i.imm) + 3 },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] << 1) - 3 },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] >> 1) * 5 },
+		func(s *state, i *inst) { s.r[i.a] = (s.r[i.b] * 3) & 0xffff },
+	}
+	for _, pct := range []int{0, 20, 40, 60, 80, 100} {
+		b.Run(fmt.Sprintf("%03d%%_fused", pct), func(b *testing.B) {
+			// nf fused slots retire 2 each, nn normal slots retire 1 each, and
+			// 2*nf / (2*nf + nn) == pct/100
+			const nf = 4096
+			nn := 0
+			if pct > 0 {
+				nn = 2 * nf * (100 - pct) / pct
+			} else {
+				nn, _ = 2*nf, 0
+			}
+			kinds := make([]bool, 0, nf+nn) // true = fused
+			if pct > 0 {
+				for i := 0; i < nf; i++ {
+					kinds = append(kinds, true)
+				}
+			}
+			for i := 0; i < nn; i++ {
+				kinds = append(kinds, false)
+			}
+			// shuffle deterministically so the handler order is unpredictable
+			st := uint32(999)
+			for i := len(kinds) - 1; i > 0; i-- {
+				st = st*1664525 + 1013904223
+				j := int((st >> 8) % uint32(i+1))
+				kinds[i], kinds[j] = kinds[j], kinds[i]
+			}
+			code := make([]inst, len(kinds))
+			retired := 0
+			for i, isFused := range kinds {
+				st = st*1664525 + 1013904223
+				code[i] = inst{imm: 1, a: uint8(i % 31), b: uint8((i + 1) % 31)}
+				if isFused {
+					code[i].fn = fusedPool[(st>>16)%uint32(len(fusedPool))]
+					retired += 2
+				} else {
+					code[i].fn = pool[(st>>16)%poolN]
+					retired++
+				}
+			}
+			b.ReportMetric(float64(100*(retired-len(code)))/float64(retired), "%%actually_fused")
+			s := &state{}
+			b.ResetTimer()
+			for i := 0; i < b.N; {
+				for k := range code {
+					code[k].fn(s, &code[k])
+				}
+				i += retired
+			}
+		})
+	}
+}

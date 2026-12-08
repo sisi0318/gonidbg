@@ -1,0 +1,34 @@
+//go:build windows && amd64
+
+package main
+
+import (
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+// Executable memory through VirtualAlloc. Reached via syscall/LazyDLL, not
+// cgo, so this still builds with CGO_ENABLED=0.
+var (
+	kernel32     = syscall.NewLazyDLL("kernel32.dll")
+	virtualAlloc = kernel32.NewProc("VirtualAlloc")
+)
+
+const (
+	memCommit            = 0x1000
+	memReserve           = 0x2000
+	pageExecuteReadWrite = 0x40
+)
+
+func allocExec(n int) ([]byte, error) {
+	p, _, err := virtualAlloc.Call(0, uintptr(n), memCommit|memReserve, pageExecuteReadWrite)
+	if p == 0 {
+		return nil, err
+	}
+	// Converting an OS-returned address to a pointer is the documented
+	// exception to the unsafe.Pointer rules; go vet flags the pattern anyway.
+	return unsafe.Slice((*byte)(unsafe.Pointer(p)), n), nil
+}
+
+func nanotime() int64 { return time.Now().UnixNano() }

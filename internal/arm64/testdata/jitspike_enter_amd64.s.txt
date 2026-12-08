@@ -1,0 +1,20 @@
+//go:build amd64
+
+#include "textflag.h"
+
+// func enter(code uintptr, state *uint64) uint64
+//
+// Calls dynamically generated machine code. Written in Go assembly, which the
+// Go assembler builds — so this needs no C toolchain and survives
+// CGO_ENABLED=0, which is the whole point of the experiment.
+//
+// NOSPLIT: no stack-growth prologue, so the generated code runs on the
+// goroutine stack as a leaf. The generated code must therefore keep its own
+// stack use trivial, and must not touch R14 (Go's current-goroutine pointer)
+// or X15 (Go's zero register), which the runtime assumes on return.
+TEXT ·enter(SB), NOSPLIT, $0-24
+	MOVQ code+0(FP), AX
+	MOVQ state+8(FP), DI
+	CALL AX
+	MOVQ AX, ret+16(FP)
+	RET

@@ -1,0 +1,17 @@
+//go:build (linux || darwin) && amd64
+
+package main
+
+import (
+	"syscall"
+	"time"
+)
+
+// Executable memory through mmap, via the syscall package rather than cgo.
+func allocExec(n int) ([]byte, error) {
+	return syscall.Mmap(-1, 0, n,
+		syscall.PROT_READ|syscall.PROT_WRITE|syscall.PROT_EXEC,
+		syscall.MAP_PRIVATE|syscall.MAP_ANON)
+}
+
+func nanotime() int64 { return time.Now().UnixNano() }
