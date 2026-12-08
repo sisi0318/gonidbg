@@ -30,6 +30,12 @@ BOOST_VER="${BOOST_VER:-1.84.0}"
 BOOST_US="${BOOST_VER//./_}"           # 1.84.0 -> 1_84_0
 JOBS="${JOBS:-4}"                      # keep modest: parallel `zig cc` can race on Windows
 DYN_REPO="${DYN_REPO:-https://github.com/lioncash/dynarmic.git}"
+# The dynarmic revision to build. Pinned: the fmt/mcl patches in step 4 are
+# written against the externals this revision vendors, the C++ shim was verified
+# with it, and the release workflow caches the built libraries keyed on this
+# script alone — so "whatever the default branch is today" would be neither
+# reproducible nor noticed. Override with DYN_REF=<commit|tag|branch>.
+DYN_REF="${DYN_REF:-a41c380246d3d9f9874f0f792d234dc0cc17c180}"
 
 # Cross-compile knobs (all unset => native host build, byte-for-byte as before).
 # Set ZIG_TARGET to a zig triple (e.g. x86_64-linux-gnu) to build the static libs
@@ -63,10 +69,16 @@ NINJA=$("$PY" -c 'import ninja,os;print(os.path.join(ninja.BIN_DIR,"ninja"))')
 echo "[tools] cmake=$CMAKE"
 echo "[tools] ninja=$NINJA"
 
-# 2) clone dynarmic (shallow, recursive) if missing
+# 2) fetch dynarmic at DYN_REF (shallow) if missing. `git clone` cannot check
+#    out an arbitrary commit, so fetch that one revision into a fresh repository.
 if [ ! -f "$DYN_SRC/CMakeLists.txt" ]; then
-  echo "[clone] $DYN_REPO -> $DYN_SRC"
-  git clone --depth 1 --recurse-submodules --shallow-submodules "$DYN_REPO" "$DYN_SRC"
+  echo "[clone] $DYN_REPO @ $DYN_REF -> $DYN_SRC"
+  mkdir -p "$DYN_SRC"
+  git -C "$DYN_SRC" init -q
+  git -C "$DYN_SRC" remote add origin "$DYN_REPO"
+  git -C "$DYN_SRC" fetch -q --depth 1 origin "$DYN_REF"
+  git -C "$DYN_SRC" checkout -q FETCH_HEAD
+  git -C "$DYN_SRC" submodule update -q --init --recursive --depth 1
 fi
 
 # 3) Boost headers (unified distribution has a single boost/ tree)
