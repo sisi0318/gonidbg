@@ -129,16 +129,6 @@ type memRange struct {
 func pageDown(x uint64) uint64 { return x &^ 0xfff }
 func pageUp(x uint64) uint64   { return (x + 0xfff) &^ 0xfff }
 
-func (e *Emulator) writableGuestRanges() []memRange {
-	var rs []memRange
-	for _, r := range e.guestRanges() {
-		if r.prot&emu.ProtWrite != 0 {
-			rs = append(rs, r)
-		}
-	}
-	return rs
-}
-
 func (e *Emulator) guestRanges() []memRange {
 	rs := []memRange{
 		{stackBase, stackSize, emu.ProtRead | emu.ProtWrite},

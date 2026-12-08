@@ -15,8 +15,6 @@ import (
 // integer ALU, 16% branch, 1.3% SIMD/FP, so BenchmarkMixed is the number that
 // matters most and the others exist to localise a regression.
 
-const benchLoops = 1 << 12
-
 // benchRun builds a CPU whose code page holds body repeated until it fills a
 // page, then executes exactly b.N instructions. body must not branch.
 func benchRun(b *testing.B, setup func(*CPU), body ...uint32) {

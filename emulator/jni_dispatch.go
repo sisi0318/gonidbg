@@ -218,11 +218,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 		ret = 0x00010006 // JNI_VERSION_1_6
 
 	case idx == jniDefineClass, idx == jniFindClass:
-		nameArg := 1
-		if idx == jniDefineClass {
-			nameArg = 1
-		}
-		name, _ := e.ReadCStr(e.jarg(b, nameArg))
+		name, _ := e.ReadCStr(e.jarg(b, 1)) // both take the name first
 		if e.classAllowed(name) {
 			ret = uint64(e.classRef(name))
 		} else {
@@ -460,7 +456,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 		if cp := e.jarg(b, 2); cp != 0 {
 			_ = e.be.MemWrite(cp, []byte{1})
 		}
-	case idx == jniReleaseStringUTFChrs, idx == jniReleaseStringChars, idx == 225, idx == 227:
+	case idx == jniReleaseStringUTFChrs, idx == jniReleaseStringChars, idx == 225: // 225 = ReleaseStringCritical
 		if cptr := e.jarg(b, 2); cptr != 0 && e.jniScratch[cptr] {
 			delete(e.jniScratch, cptr)
 			e.Free(cptr)
@@ -552,7 +548,11 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 
 	case idx == jniNewGlobalRef, idx == jniNewLocalRef, idx == 226:
 		ret = e.jarg(b, 1)
-	case idx == jniDeleteGlobalRef, idx == jniDeleteLocalRef:
+	// 227 = DeleteWeakGlobalRef. It was listed with the string-release calls
+	// above, which read their buffer pointer from X2 — a register this call
+	// does not set — and would have freed a live string buffer if the stale
+	// value there happened to be one.
+	case idx == jniDeleteGlobalRef, idx == jniDeleteLocalRef, idx == 227:
 		ret = 0
 
 	case idx == jniThrow, idx == jniThrowNew:
@@ -934,13 +934,11 @@ func (e *Emulator) unpinPrimArray(arrRef, ptr, mode uint64) {
 	if mode != 2 { // 2 = JNI_ABORT
 		if o := e.vm.Deref(dvm.Ref(int32(arrRef))); o != nil {
 			n := arrayLength(o)
-			raw, esz := encodePrimSlice(o)
-			if len(raw) > 0 {
+			if raw, _ := encodePrimSlice(o); len(raw) > 0 {
 				if d, err := e.be.MemRead(ptr, uint64(len(raw))); err == nil {
 					decodePrimSlice(o, 0, n, d)
 				}
 			}
-			_ = esz
 		}
 	}
 	if mode != 1 { // 1 = JNI_COMMIT (copy back, keep pinned)
@@ -1417,15 +1415,6 @@ func (e *Emulator) gstr(ref uint64) string {
 		}
 	}
 	return ""
-}
-
-func (e *Emulator) gbytes(ref uint64) []byte {
-	if o := e.vm.Deref(dvm.Ref(int32(ref))); o != nil {
-		if b, ok := o.Value.([]byte); ok {
-			return b
-		}
-	}
-	return nil
 }
 
 func (e *Emulator) classRef(name string) dvm.Ref {

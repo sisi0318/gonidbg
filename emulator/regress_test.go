@@ -722,3 +722,31 @@ func TestEmbeddedAssets(t *testing.T) {
 		t.Errorf("slen = %d, %v", r, err)
 	}
 }
+
+// DeleteWeakGlobalRef (slot 227) was dispatched as a string-release call, which
+// frees the buffer named by X2 — a register DeleteWeakGlobalRef does not use.
+// A stale buffer pointer there got a live GetStringUTFChars buffer unmapped.
+func TestDeleteWeakGlobalRefLeavesStringBuffersAlone(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		env := e.JNIEnv()
+		str := uint64(dvm.NewString(e.vm, "still mapped"))
+		chars, err := e.CallFunc(jniTailCall(t, e, 169), env, str, 0) // GetStringUTFChars
+		if err != nil || chars == 0 {
+			t.Fatalf("GetStringUTFChars = %#x, %v", chars, err)
+		}
+		// X2 still holds the buffer pointer, as it easily can in real code.
+		if _, err := e.CallFunc(jniTailCall(t, e, 227), env, str, chars); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := e.ReadCStr(chars); err != nil || got != "still mapped" {
+			t.Errorf("string buffer after DeleteWeakGlobalRef = %q, %v", got, err)
+		}
+		// ReleaseStringUTFChars is what frees it.
+		if _, err := e.CallFunc(jniTailCall(t, e, 170), env, str, chars); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.ReadBytes(chars, 1); err == nil {
+			t.Error("buffer still mapped after ReleaseStringUTFChars")
+		}
+	})
+}

@@ -1630,7 +1630,11 @@ func sysFaccessat(c *Context, a [6]uint64) int64 {
 
 // inoFor derives a stable, non-zero inode number from a guest path.
 func inoFor(p string) uint64 {
-	h := uint64(1469598103934665603) // FNV-1a offset basis
+	// FNV-1a's mixing step with a seed that is NOT the standard offset basis
+	// (that is 14695981039346656037; a digit went missing). Left as is on
+	// purpose: the result is the inode number guests see, so correcting the
+	// constant would change every one of them for no benefit.
+	h := uint64(1469598103934665603)
 	for i := 0; i < len(p); i++ {
 		h = (h ^ uint64(p[i])) * 1099511628211
 	}
