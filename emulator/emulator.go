@@ -207,6 +207,12 @@ type Emulator struct {
 	// leaseCtx bounds every call on a Pool worker to the context it was
 	// acquired with. nil outside a lease.
 	leaseCtx context.Context
+	// topSP is the stack pointer top-level calls start from, read lazily and
+	// reused while topSPValid (a call that returns leaves SP where it found
+	// it). A call that fails is rewound to it. Anything that moves SP outside a
+	// call clears topSPValid.
+	topSP      uint64
+	topSPValid bool
 
 	jniEnv       uint64         // guest JNIEnv* (points to a stub function table)
 	javaVM       uint64         // guest JavaVM*
@@ -1008,7 +1014,20 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 			}
 		}()
 	} else {
-		// (Not named err: the deferred function below must see the result.)
+		// A call that does not return (fault, stop, timeout) leaves SP deep in
+		// the callee's frames. Put it back, or every failed call would eat a
+		// little more of the stack until the next one overflowed it.
+		if !e.topSPValid {
+			if sp, rerr := e.be.RegRead(emu.RegSP); rerr == nil {
+				e.topSP, e.topSPValid = sp, true
+			}
+		}
+		defer func() {
+			if err != nil && e.topSPValid {
+				_ = e.be.RegWrite(emu.RegSP, e.topSP)
+			}
+		}()
+		// (Not named err: the deferred functions here must see the result.)
 		disarm, armErr := e.armWatchdog(ctx)
 		if armErr != nil {
 			return 0, fmt.Errorf("call @0x%x: %w", addr, armErr)

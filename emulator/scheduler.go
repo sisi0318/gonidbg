@@ -120,6 +120,7 @@ func (e *Emulator) RunThreads() (int, error) {
 		e.kctx.Tid = 0
 		_ = e.be.RestoreContext(mainCtx)
 		_ = mainCtx.Free()
+		e.topSPValid = false
 	}()
 
 	ran := 0

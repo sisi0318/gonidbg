@@ -478,3 +478,37 @@ func TestPoolCloseWakesBlockedAcquire(t *testing.T) {
 		t.Error("Acquire after Close succeeded")
 	}
 }
+
+// A call that fails to return must not leave the stack pointer inside the
+// callee's frames: every such failure used to lower the SP the next call
+// started from, until the stack ran out.
+func TestFailedCallRestoresSP(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		var entrySP []uint64
+		rm, err := e.HookSymbol("add", func(h *Hook) { entrySP = append(entrySP, h.SP()) })
+		if err != nil {
+			t.Skipf("engine has no code hooks: %v", err)
+		}
+		defer rm()
+		if _, err := e.CallSymbol("add", 1, 2); err != nil {
+			t.Fatal(err)
+		}
+		// uname_machine_len has a 0x1b0-byte frame; derail it inside uname().
+		rmFault, err := e.HookSymbol("uname", func(h *Hook) { h.SetPC(0x10) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			if _, err := e.CallSymbol("uname_machine_len"); err == nil {
+				t.Fatal("derailed call reported success")
+			}
+		}
+		rmFault()
+		if _, err := e.CallSymbol("add", 1, 2); err != nil {
+			t.Fatal(err)
+		}
+		if len(entrySP) != 2 || entrySP[0] != entrySP[1] {
+			t.Errorf("SP at call entry was %#x before the failed calls and %#x after", entrySP[0], entrySP[len(entrySP)-1])
+		}
+	})
+}

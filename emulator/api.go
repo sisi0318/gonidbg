@@ -229,6 +229,7 @@ func (h *Hook) SetReg(i int, v uint64) {
 	case i >= 0 && i <= 30:
 		_ = h.e.be.RegWrite(emu.RegX0+emu.Reg(i), v)
 	case i == 31:
+		h.e.topSPValid = false
 		_ = h.e.be.RegWrite(emu.RegSP, v)
 	case i == 32:
 		_ = h.e.be.RegWrite(emu.RegPC, v)

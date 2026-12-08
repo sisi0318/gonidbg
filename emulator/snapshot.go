@@ -335,6 +335,7 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 	if err := e.be.RestoreContext(snap.cpu); err != nil {
 		return fmt.Errorf("restore: cpu: %w", err)
 	}
+	e.topSPValid = false
 
 	e.restoreLink(&snap.link)
 	e.vm.Restore(snap.vmstate)

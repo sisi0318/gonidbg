@@ -494,6 +494,9 @@ func (d *Debugger) setReg(f []string) {
 			return
 		}
 	}
+	if r == emu.RegSP {
+		d.e.topSPValid = false
+	}
 	if err := d.e.be.RegWrite(r, val); err != nil {
 		fmt.Fprintf(d.Out, "reg write error: %v\n", err)
 		return
