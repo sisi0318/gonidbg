@@ -313,3 +313,32 @@ func TestBrkGrowsAfterShrinking(t *testing.T) {
 		}
 	})
 }
+
+// A library whose section header table was stripped (as packers do) must link
+// and run like the original; it used to load with no exports and no
+// relocations applied.
+func TestLoadLibraryWithoutSectionHeaders(t *testing.T) {
+	raw, err := os.ReadFile("../examples/native/native.so")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint64(stripped[0x28:], 0) // e_shoff
+	binary.LittleEndian.PutUint16(stripped[0x3c:], 0) // e_shnum
+	binary.LittleEndian.PutUint16(stripped[0x3e:], 0) // e_shstrndx
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		m, err := e.LoadModuleBytes(stripped, "stripped.so")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// slen calls strlen through the PLT, so it only works if the JUMP_SLOT
+		// relocation was found and applied.
+		slen, ok := m.Sym("slen")
+		if !ok {
+			t.Fatalf("stripped.so exports %d symbols, slen not among them", len(m.Img.Exports))
+		}
+		if r, err := e.CallFunc(slen, e.WriteCStringAlloc("hello")); err != nil || r != 5 {
+			t.Errorf("slen(\"hello\") in the stripped library = %d, %v; want 5", r, err)
+		}
+	})
+}

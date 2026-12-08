@@ -116,8 +116,12 @@ func ParseBytes(path string, raw []byte) (*Image, error) {
 		Exports: map[string]uint64{},
 		raw:     raw,
 	}
-	img.Needed, _ = f.DynString(elf.DT_NEEDED)
-	if sn, _ := f.DynString(elf.DT_SONAME); len(sn) > 0 {
+	dynInfo, err := newDynInfo(f)
+	if err != nil {
+		return nil, err
+	}
+	img.Needed = dynInfo.strings(elf.DT_NEEDED)
+	if sn := dynInfo.strings(elf.DT_SONAME); len(sn) > 0 {
 		img.Soname = sn[0]
 	}
 
@@ -138,7 +142,10 @@ func ParseBytes(path string, raw []byte) (*Image, error) {
 	img.LoadSpan = pageUp(maxEnd)
 
 	// Dynamic symbols (index-aligned with relocation r_sym).
-	dyn, err := f.DynamicSymbols()
+	dyn, err := dynInfo.symbols()
+	if dynInfo.fromPT && err != nil {
+		return nil, err
+	}
 	if err == nil {
 		// debug/elf drops the null symbol at index 0; r_sym indexes the real
 		// table, so prepend a placeholder to realign.
@@ -229,15 +236,13 @@ func ParseBytes(path string, raw []byte) (*Image, error) {
 	}
 	// Fallback for section-header-stripped ELFs: read relocation tables from PT_DYNAMIC.
 	if len(img.Relocs) == 0 {
-		if err := parseDynamicRelocs(f, img, implicit); err != nil {
+		if err := parseDynamicRelocs(dynInfo, img, implicit); err != nil {
 			return nil, err
 		}
 	}
 
 	// init_array
-	if v, err := f.DynValue(elf.DT_INIT); err == nil && len(v) > 0 {
-		img.Init = v[0]
-	}
+	img.Init = dynInfo.value(elf.DT_INIT)
 	for _, sec := range f.Sections {
 		if sec.Type == elf.SHT_INIT_ARRAY {
 			img.InitArrayAddr = sec.Addr
@@ -253,14 +258,12 @@ func ParseBytes(path string, raw []byte) (*Image, error) {
 	}
 	// Fallback for section-header-stripped ELFs: DT_INIT_ARRAY + DT_INIT_ARRAYSZ.
 	if img.InitArrayLen == 0 {
-		if va, err := f.DynValue(elf.DT_INIT_ARRAY); err == nil && len(va) > 0 && va[0] != 0 {
-			if sz, err := f.DynValue(elf.DT_INIT_ARRAYSZ); err == nil && len(sz) > 0 && sz[0] >= 8 {
-				img.InitArrayAddr = va[0]
-				img.InitArrayLen = int(sz[0] / 8)
-				if data := readVaddr(f, va[0], sz[0]); len(data) >= 8 {
-					for off := 0; off+8 <= len(data); off += 8 {
-						img.InitArray = append(img.InitArray, binary.LittleEndian.Uint64(data[off:]))
-					}
+		if va, sz := dynInfo.value(elf.DT_INIT_ARRAY), dynInfo.value(elf.DT_INIT_ARRAYSZ); va != 0 && sz >= 8 {
+			img.InitArrayAddr = va
+			img.InitArrayLen = int(sz / 8)
+			if data := readVaddr(f, va, sz); len(data) >= 8 {
+				for off := 0; off+8 <= len(data); off += 8 {
+					img.InitArray = append(img.InitArray, binary.LittleEndian.Uint64(data[off:]))
 				}
 			}
 		}
@@ -353,14 +356,13 @@ const (
 	dtRelrSz        elf.DynTag = 35
 )
 
-func parseDynamicRelocs(f *elf.File, img *Image, implicit func(uint64) int64) error {
+func parseDynamicRelocs(di *dynInfo, img *Image, implicit func(uint64) int64) error {
 	dynRange := func(addrTag, szTag elf.DynTag) []byte {
-		a, err1 := f.DynValue(addrTag)
-		s, err2 := f.DynValue(szTag)
-		if err1 != nil || err2 != nil || len(a) == 0 || len(s) == 0 || a[0] == 0 || s[0] == 0 {
+		a, s := di.value(addrTag), di.value(szTag)
+		if a == 0 || s == 0 {
 			return nil
 		}
-		return readVaddr(f, a[0], s[0])
+		return readVaddr(di.f, a, s)
 	}
 	appendRela := func(data []byte) {
 		for off := 0; off+24 <= len(data); off += 24 {
@@ -402,8 +404,7 @@ func parseDynamicRelocs(f *elf.File, img *Image, implicit func(uint64) int64) er
 		img.Relocs = append(img.Relocs, decodeRELR(d, implicit)...)
 	}
 	if d := dynRange(elf.DT_JMPREL, elf.DT_PLTRELSZ); len(d) > 0 {
-		pltRel, _ := f.DynValue(elf.DT_PLTREL)
-		if len(pltRel) > 0 && elf.DynTag(pltRel[0]) == elf.DT_REL {
+		if elf.DynTag(di.value(elf.DT_PLTREL)) == elf.DT_REL {
 			img.Relocs = append(img.Relocs, decodeREL(d, implicit)...)
 		} else {
 			appendRela(d)
