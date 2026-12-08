@@ -1225,7 +1225,9 @@ func decodeSIMD2MiscFP(in *inst, raw uint32, scalar bool, u, size, opcode uint32
 		op = vmFNEG
 	case 0b1011000:
 		op = vmFRINTA
-	case 0b1011001:
+	case 0b1011001, 0b1111001:
+		// FRINTX (a == 0) and FRINTI (a == 1) both round in the FPCR mode and
+		// differ only in whether Inexact is raised, which FPSR does not model.
 		op = vmFRINTI
 	case 0b1011010:
 		op = vmFCVTNU

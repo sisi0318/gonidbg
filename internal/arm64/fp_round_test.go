@@ -99,3 +99,35 @@ func TestIntToSingleRoundsOnce(t *testing.T) {
 		check("scvtf s0,x0,#1", scvtfFix, x, half)
 	}
 }
+
+// Vector FRINTI (U=1, a=1, opcode 11001) used to be missing from the decode
+// table: only its FRINTX neighbour (a=0) was listed, so real code using
+// frinti v.4s / v.2d stopped with an undefined-instruction error.
+func TestVectorFrintiAndFrintx(t *testing.T) {
+	in := [4]float32{1.5, 2.5, -2.5, 0.25}
+	want := [4]float32{2, 2, -2, 0} // round to nearest, ties to even
+	for name, insn := range map[string]uint32{
+		"frinti v0.4s, v1.4s": 0x6ea19820,
+		"frintx v0.4s, v1.4s": 0x6e219820,
+	} {
+		if !Decodable(insn) {
+			t.Errorf("%s (%#08x) is not decodable", name, insn)
+			continue
+		}
+		c := newTest(t, insn)
+		for i, f := range in {
+			c.V[1][i/2] |= uint64(math.Float32bits(f)) << (32 * (i % 2))
+		}
+		run(t, c, 1)
+		for i, w := range want {
+			if got := math.Float32frombits(uint32(c.V[0][i/2] >> (32 * (i % 2)))); got != w {
+				t.Errorf("%s lane %d = %v, want %v", name, i, got, w)
+			}
+		}
+	}
+	for _, insn := range []uint32{0x6ee19820, 0x2ea19820} { // frinti v0.2d / v0.2s
+		if !Decodable(insn) {
+			t.Errorf("frinti %#08x is not decodable", insn)
+		}
+	}
+}
