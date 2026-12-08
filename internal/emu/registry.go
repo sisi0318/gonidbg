@@ -8,16 +8,16 @@ import (
 
 // This file is the engine-selection layer — the Go analogue of unidbg's
 // backend factory registry (com.github.unidbg.arm.backend.BackendFactory),
-// where you pick the CPU engine at VM creation. Each concrete backend lives in
-// its own build-tag-gated file and registers itself from an init():
+// where you pick the CPU engine at VM creation. Each backend lives in its own
+// file and registers itself from an init():
 //
+//	interp.go        (no build tag)         -> Register("interp", ...)
 //	unicorn_cgo.go   (//go:build unicorn)   -> Register("unicorn", ...)
 //	dynarmic_cgo.go  (//go:build dynarmic)  -> Register("dynarmic", ...)
 //
 // So which engines exist in a binary is decided at build time (`-tags`), and
 // which one is used is decided at run time (arg / $GONIDBG_ENGINE / default).
-// A pure-Go build registers nothing; New then returns ErrNoBackend, exactly as
-// the old stub backend did.
+// A pure-Go build has the interpreter alone.
 
 // Factory builds a fresh backend instance.
 type Factory func() (Backend, error)

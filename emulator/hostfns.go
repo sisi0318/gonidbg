@@ -101,6 +101,10 @@ func hostDlopen(e *Emulator, b emu.Backend) {
 	if data, verr := e.fs.Read(guestPath); verr == nil {
 		m, lerr := e.LoadModuleBytes(data, base)
 		if lerr == nil {
+			// A library that came from the system image is one, wherever its
+			// bytes were read from: /proc/self/maps and dladdr must show it
+			// under /system/lib64, not under the app's own lib directory.
+			m.sysLib = isSystemLibPath(guestPath)
 			_ = e.RunInit(m)
 			e.dlErr = ""
 			_ = b.RegWrite(emu.RegX0, m.Base)
@@ -132,6 +136,15 @@ func hostDlopen(e *Emulator, b emu.Backend) {
 		fmt.Printf("[dlopen] %s -> NULL (%s)\n", rawName, e.dlErr)
 	}
 	_ = b.RegWrite(emu.RegX0, 0)
+}
+
+func isSystemLibPath(guestPath string) bool {
+	for _, dir := range []string{"/system/", "/vendor/", "/apex/"} {
+		if strings.HasPrefix(guestPath, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // hostDlsym implements dlsym(handle, symbol).

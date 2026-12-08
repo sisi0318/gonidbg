@@ -781,3 +781,21 @@ func TestStopReasonIsInTheError(t *testing.T) {
 		t.Errorf("add afterwards = %d, %v", r, err)
 	}
 }
+
+// A system library opened with dlopen() is still a system library: it used to
+// be listed in /proc/self/maps under the application's own lib directory.
+func TestDlopenedSystemLibraryPath(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		h, err := e.CallSymbol("dlopen", e.WriteCStringAlloc("libz.so"), 2)
+		if err != nil || h == 0 {
+			t.Fatalf("dlopen(libz.so) = %#x, %v", h, err)
+		}
+		maps := e.formatMaps()
+		if !strings.Contains(maps, "/system/lib64/libz.so") {
+			t.Errorf("/proc/self/maps does not list /system/lib64/libz.so")
+		}
+		if strings.Contains(maps, "/lib/arm64/libz.so") {
+			t.Errorf("/proc/self/maps lists libz.so under the app's lib directory")
+		}
+	})
+}

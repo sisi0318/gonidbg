@@ -1,18 +1,18 @@
-// Package emu defines the CPU backend abstraction — the single component that
-// cannot be written in pure Go. It mirrors the surface unidbg's
-// com.github.unidbg.arm.backend.Backend exposes and that unidbg uses:
-// register access, guest memory map/read/write/protect, code hooks, and
-// run/stop.
+// Package emu defines the CPU backend abstraction and holds its engines. The
+// interface mirrors the surface unidbg's com.github.unidbg.arm.backend.Backend
+// exposes and that unidbg uses: register access, guest memory
+// map/read/write/protect, code hooks, and run/stop.
 //
-// Like unidbg, the engine is selectable. Concrete backends are compiled in via
-// build tags and register themselves (see registry.go):
+// Like unidbg, the engine is selectable. Each one registers itself (see
+// registry.go):
 //
+//	(always)        -> "interp", the pure-Go AArch64 interpreter (interp.go)
 //	-tags unicorn   -> Unicorn2 via cgo, runtime-loaded libunicorn (unicorn_cgo.go)
 //	-tags dynarmic  -> dynarmic JIT, statically linked C++ (dynarmic_cgo.go)
 //
-// Build with both to choose at run time (arg / $GONIDBG_ENGINE). Everything else
-// in this module is written against this interface so it compiles and is
-// testable without a C toolchain (a pure-Go build registers no backend).
+// Build with several to choose at run time (arg / $GONIDBG_ENGINE). Everything
+// else in this module is written against this interface, and because the
+// interpreter needs no C toolchain, a pure-Go build is fully functional.
 package emu
 
 import (
@@ -22,9 +22,9 @@ import (
 	"runtime/debug"
 )
 
-// ErrNoBackend is returned when no CPU backend is compiled in (a pure-Go build
-// with neither the `unicorn` nor the `dynarmic` build tag).
-var ErrNoBackend = errors.New("emu: no CPU backend compiled in (build with -tags unicorn and/or -tags dynarmic)")
+// ErrNoBackend is returned when no CPU backend is registered. The interpreter
+// registers itself unconditionally, so a normal build never produces it.
+var ErrNoBackend = errors.New("emu: no CPU backend registered")
 
 // Prot bits for mem_map / mem_protect (match Unicorn UC_PROT_*).
 const (

@@ -399,6 +399,9 @@ func (e *Emulator) HookMemWrite(start, end uint64, fn func(h *Hook, addr uint64,
 // Trace prints every executed instruction's PC (with nearest symbol and
 // disassembly) in [start,end). Returns a remover.
 func (e *Emulator) Trace(start, end uint64) (func(), error) {
+	if !emu.HasCodeHooks(e.be) {
+		return nil, fmt.Errorf("Trace needs an engine with per-instruction hooks (current %q)", e.engine)
+	}
 	h, err := e.be.HookCode(start, end, func(b emu.Backend, addr uint64, size uint32) {
 		if raw, ok := e.insnAt(addr); ok {
 			fmt.Printf("[trace] 0x%x  %-32s  %08x  %s\n", addr, e.NearestSym(addr), raw, arm64.Disasm(raw, addr))
