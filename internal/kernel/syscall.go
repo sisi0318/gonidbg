@@ -129,6 +129,7 @@ const (
 	ENOTDIR = 20
 	EISDIR  = 21
 	EINVAL  = 22
+	EFBIG   = 27
 	ESPIPE  = 29
 	EPIPE   = 32
 	ERANGE  = 34
@@ -541,6 +542,7 @@ var errnoNames = map[int64]string{
 	EPERM: "EPERM", ENOENT: "ENOENT", EBADF: "EBADF", EAGAIN: "EAGAIN",
 	ENOMEM: "ENOMEM", EACCES: "EACCES", EFAULT: "EFAULT", EEXIST: "EEXIST",
 	ENOTDIR: "ENOTDIR", EISDIR: "EISDIR", EINVAL: "EINVAL", ESPIPE: "ESPIPE",
+	EFBIG: "EFBIG",
 	EPIPE: "EPIPE", ERANGE: "ERANGE", ENOSYS: "ENOSYS",
 }
 
@@ -592,11 +594,32 @@ const (
 	mapAnon  = 0x20
 )
 
+// Bounds on what one guest request may make the host allocate. Each of these
+// sizes comes straight out of a guest register, and an allocation the host
+// cannot satisfy is a fatal runtime error, not something a caller can recover
+// from — in a pooled server it would take every worker down. They are far
+// above anything a real library asks for.
+const (
+	// maxMapLen bounds one mmap/mremap length. The interpreter keeps a page
+	// table entry per mapped guest page, so even PROT_NONE reservations cost
+	// host memory in proportion to their size.
+	maxMapLen = 4 << 30
+	// maxOverlayFile bounds one file in the in-memory writable overlay.
+	maxOverlayFile = 64 << 20
+	// maxPipeBuf bounds what a pipe may hold unread.
+	maxPipeBuf = 16 << 20
+	// brkLimit is where the program break stops: the start of the mmap arena.
+	brkLimit = memory.MmapBase
+)
+
 func sysMmap(c *Context, a [6]uint64) int64 {
 	// addr, length, prot, flags, fd, offset
 	hint, rawLen := a[0], a[1]
 	if rawLen == 0 {
 		return -EINVAL
+	}
+	if rawLen > maxMapLen {
+		return -ENOMEM
 	}
 	length := pageUp(rawLen)
 	prot := int(a[2]) & emu.ProtAll
@@ -612,11 +635,9 @@ func sysMmap(c *Context, a [6]uint64) int64 {
 		}
 		data := c.fileData(f)
 		if offset < uint64(len(data)) {
-			end := offset + rawLen
-			if end > uint64(len(data)) {
-				end = uint64(len(data))
-			}
-			backing = data[offset:end]
+			// offset+rawLen can wrap, so clamp the length instead of the end.
+			n := min(rawLen, uint64(len(data))-offset)
+			backing = data[offset : offset+n]
 		}
 	}
 
@@ -642,6 +663,11 @@ func sysMmap(c *Context, a [6]uint64) int64 {
 		addr = 0x40000000
 	}
 	if err := c.B.MemMap(addr, length, prot|emu.ProtRead); err != nil {
+		// Keep the allocator table in step with the engine: a region left
+		// behind here would be handed out again as if it were mapped.
+		if c.Mem != nil {
+			c.Mem.Munmap(addr, length)
+		}
 		return -ENOMEM
 	}
 	if len(backing) > 0 {
@@ -654,6 +680,12 @@ func sysMmap(c *Context, a [6]uint64) int64 {
 }
 
 func sysMremap(c *Context, a [6]uint64) int64 {
+	if a[1] > maxMapLen {
+		return -EINVAL
+	}
+	if a[2] > maxMapLen {
+		return -ENOMEM
+	}
 	oldAddr := a[0] &^ 0xfff
 	oldLen := pageUp(a[1])
 	newLen := pageUp(a[2])
@@ -691,6 +723,9 @@ func sysMremap(c *Context, a [6]uint64) int64 {
 		newAddr = oldAddr + oldLen + 0x10000
 	}
 	if err := c.B.MemMap(newAddr, newLen, prot); err != nil {
+		if c.Mem != nil {
+			c.Mem.Munmap(newAddr, newLen)
+		}
 		return -ENOMEM
 	}
 	_ = c.B.MemWrite(newAddr, oldData)
@@ -705,6 +740,11 @@ func (c *Context) writeOverlay(f *openFile, off int64, d []byte, updatePos bool)
 	w := c.wstore()
 	cur := w[f.path]
 	end := off + int64(len(d))
+	// The file is a contiguous []byte, so writing one byte at offset N
+	// allocates N+1 of them; lseek accepts any N. (end < off: the sum wrapped.)
+	if off < 0 || end < off || end > maxOverlayFile {
+		return -EFBIG
+	}
 	if int64(len(cur)) < end {
 		nb := make([]byte, end)
 		copy(nb, cur)
@@ -751,6 +791,9 @@ func sysWrite(c *Context, a [6]uint64) int64 {
 			}
 			if c.pipes == nil {
 				c.pipes = map[int][]byte{}
+			}
+			if len(c.pipes[f.pipeID])+len(d) > maxPipeBuf {
+				return -EAGAIN // full, and nothing will ever block to drain it
 			}
 			c.pipes[f.pipeID] = append(c.pipes[f.pipeID], d...)
 			return int64(len(d))
@@ -866,6 +909,9 @@ func (c *Context) writevChunk(wf *openFile, fd int32, d []byte) int64 {
 	case wf.kind == fkPipeW:
 		if c.pipes == nil {
 			c.pipes = map[int][]byte{}
+		}
+		if len(c.pipes[wf.pipeID])+len(d) > maxPipeBuf {
+			return -EAGAIN
 		}
 		c.pipes[wf.pipeID] = append(c.pipes[wf.pipeID], d...)
 	case wf.writable:
@@ -1316,8 +1362,11 @@ func sysEpollCreate(c *Context, _ [6]uint64) int64 {
 
 func sysFtruncate(c *Context, a [6]uint64) int64 {
 	fd, length := int32(a[0]), int64(a[1])
-	if length < 0 || length > 64<<20 {
+	if length < 0 {
 		return -EINVAL
+	}
+	if length > maxOverlayFile {
+		return -EFBIG
 	}
 	f := c.fdTable()[fd]
 	if f == nil || !f.writable {
@@ -1606,13 +1655,18 @@ func sysBrk(c *Context, a [6]uint64) int64 {
 		c.brkCur = BrkBase
 	}
 	want := a[0]
-	if want == 0 || want < BrkBase {
+	if want == 0 || want < BrkBase || want > brkLimit {
 		return int64(c.brkCur)
 	}
-	if hi, lo := pageUp(want), pageUp(c.brkCur); hi > lo {
+	switch hi, lo := pageUp(want), pageUp(c.brkCur); {
+	case hi > lo:
 		if err := c.B.MemMap(lo, hi-lo, emu.ProtRead|emu.ProtWrite); err != nil {
 			return int64(c.brkCur)
 		}
+	case hi < lo:
+		// Give the pages back, as Linux does. Leaving them mapped made every
+		// later attempt to grow the break fail on the overlap.
+		_ = c.B.MemUnmap(hi, lo-hi)
 	}
 	c.brkCur = want
 	return int64(want)

@@ -48,6 +48,9 @@ func (s *Space) Map(addr, size uint64, prot int, desc string) error {
 	if size == 0 {
 		return fmt.Errorf("memory: zero-size map at 0x%x", addr)
 	}
+	if addr+size < addr {
+		return fmt.Errorf("memory: map 0x%x+0x%x wraps the address space", addr, size)
+	}
 	idx := sort.Search(len(s.regions), func(i int) bool { return s.regions[i].End() > addr })
 	if idx < len(s.regions) && s.regions[idx].Addr < addr+size {
 		r := s.regions[idx]

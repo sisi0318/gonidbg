@@ -296,3 +296,20 @@ func TestRestoreForgetsModulesLoadedAfterSnapshot(t *testing.T) {
 		}
 	})
 }
+
+// The program break must be able to grow again after it shrank. The pages
+// above a lowered break stayed mapped, so the next growth failed on the
+// overlap and sbrk() returned -1 from then on.
+func TestBrkGrowsAfterShrinking(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		for _, inc := range []int64{0x3000, -0x2000, 0x2000, 0x8000} {
+			r, err := e.CallSymbol("sbrk", uint64(inc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r == ^uint64(0) {
+				t.Fatalf("sbrk(%#x) failed", inc)
+			}
+		}
+	})
+}
