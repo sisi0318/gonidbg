@@ -623,3 +623,53 @@ func TestMunmapAcrossHole(t *testing.T) {
 		}
 	})
 }
+
+// Guest threads: every pthread_create must get its own handle (the 257th used
+// to get the first one's), and a finished, joined thread must give its stack
+// back (each used to keep 1 MiB of guest address space forever).
+func TestThreadHandlesAndStackRelease(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		const threads = 300
+		fib := mustSym(t, e, "fib")
+		slot := e.Malloc(16)
+		regionsBefore := len(e.mem.Regions())
+
+		handles := make(map[uint64]bool, threads)
+		var order []uint64
+		for i := 0; i < threads; i++ {
+			if rc, err := e.CallSymbol("pthread_create", slot, 0, fib, 10); err != nil || rc != 0 {
+				t.Fatalf("pthread_create %d = %d, %v", i, rc, err)
+			}
+			h, _ := e.ReadU64(slot)
+			if handles[h] {
+				t.Fatalf("thread %d got handle %#x, which an earlier thread already has", i, h)
+			}
+			handles[h] = true
+			order = append(order, h)
+		}
+		if _, err := e.RunThreads(); err != nil {
+			t.Fatal(err)
+		}
+		if n := e.PendingThreads(); n != 0 {
+			t.Fatalf("%d threads still pending after RunThreads", n)
+		}
+		for i, h := range order {
+			if rc, err := e.CallSymbol("pthread_join", h, slot+8); err != nil || rc != 0 {
+				t.Fatalf("pthread_join %d = %d, %v", i, rc, err)
+			}
+			if ret, _ := e.ReadU64(slot + 8); ret != 55 {
+				t.Fatalf("thread %d returned %d, want fib(10) = 55", i, ret)
+			}
+		}
+		if len(e.fibers) != 0 {
+			t.Errorf("%d joined threads are still in the thread table", len(e.fibers))
+		}
+		if after := len(e.mem.Regions()); after != regionsBefore {
+			t.Errorf("%d guest regions before the threads, %d after: their stacks were not released", regionsBefore, after)
+		}
+		// The emulator carries on normally on the main thread.
+		if r, err := e.CallSymbol("add", 2, 3); err != nil || r != 5 {
+			t.Errorf("add after RunThreads = %d, %v", r, err)
+		}
+	})
+}

@@ -56,7 +56,8 @@ type fiber struct {
 	routine  uint64         // start_routine
 	arg      uint64         // its argument
 	sp       uint64         // dedicated stack top
-	tls      uint64         // dedicated bionic TLS block
+	stack    uint64         // base of the stack mapping (0 once released)
+	tls      uint64         // dedicated bionic TLS block (0 once released)
 	started  bool           // false until first run
 	ctx      emu.CPUContext // saved full CPU context while suspended
 	state    fiberState
@@ -84,6 +85,7 @@ func (e *Emulator) newFiber(routine, arg uint64) *fiber {
 		routine: routine,
 		arg:     arg,
 		sp:      base + fiberStackSize - 0x200, // 16-aligned, headroom
+		stack:   base,
 		tls:     tls,
 		state:   fsRunnable,
 	}
@@ -164,7 +166,39 @@ func (e *Emulator) parkFiber(f *fiber) {
 	}
 }
 
-func fiberHandle(id int) uint64 { return uint64(0x7300 | id) }
+// fiberHandle is the pthread_t handed to the guest for fiber id. The id goes
+// in the low half on its own: OR-ing it into 0x7300 made id 256 collide with
+// the tag bits, so the 257th thread got the first one's handle.
+func fiberHandle(id int) uint64 { return 0x7300<<32 | uint64(uint32(id)) }
+
+// finishFiber marks f done and gives back its stack and TLS mappings. Without
+// this every pthread_create on a long-lived emulator kept 1 MiB of guest
+// address space for good.
+func (e *Emulator) finishFiber(f *fiber) {
+	f.state = fsDone
+	if f.ctx != nil {
+		_ = f.ctx.Free()
+		f.ctx = nil
+	}
+	if f.stack != 0 {
+		e.Free(f.stack)
+		f.stack = 0
+	}
+	if f.tls != 0 {
+		e.Free(f.tls)
+		f.tls = 0
+	}
+}
+
+// forgetFiber drops a finished fiber from the table once it has been joined.
+func (e *Emulator) forgetFiber(f *fiber) {
+	for i, x := range e.fibers {
+		if x == f {
+			e.fibers = append(e.fibers[:i], e.fibers[i+1:]...)
+			return
+		}
+	}
+}
 
 func (e *Emulator) fiberByHandle(h uint64) *fiber {
 	for _, f := range e.fibers {
@@ -216,7 +250,7 @@ func (e *Emulator) runFiberSlice(f *fiber) error {
 		if e.cfg.Verbose {
 			fmt.Printf("[sched] fiber %d fault: %v\n", f.id, err)
 		}
-		f.state = fsDone
+		e.finishFiber(f)
 		return nil
 	}
 	if exited, code := e.GuestExited(); exited {
@@ -224,8 +258,8 @@ func (e *Emulator) runFiberSlice(f *fiber) error {
 	}
 
 	if pc, _ := e.be.RegRead(emu.RegPC); pc == sentinel {
-		f.state = fsDone
 		f.ret, _ = e.be.RegRead(emu.RegX0)
+		e.finishFiber(f)
 		return nil
 	}
 	ctx, err := e.be.SaveContext()

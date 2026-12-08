@@ -296,6 +296,7 @@ func hostPthreadJoin(e *Emulator, b emu.Backend) {
 	f := e.fiberByHandle(tid)
 	if f != nil && f.state == fsDone {
 		result = f.ret
+		e.forgetFiber(f) // joined: nothing can ask about it again
 	} else if f != nil && e.cfg.Verbose {
 		fmt.Printf("[pthread_join] fiber %d has not run yet — returning *retval=NULL "+
 			"(drive RunThreads between top-level calls to let it run)\n", f.id)
