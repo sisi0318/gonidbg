@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 	"unicode/utf16"
 
 	"github.com/sisi0318/gonidbg/dvm"
@@ -576,7 +577,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			var args []uint64
 			if mr := e.methods[dvm.Ref(int32(e.jarg(b, 2)))]; mr != nil {
 				sig = cls.Name + "->" + mr.m.Name + mr.m.Sig
-				args = e.callArgs(b, modeOf(idx, 28), 3)
+				args = e.callArgs(b, modeOf(idx, 28), 3, mr.m.Sig)
 			}
 			if o := e.vm.Jni().NewObjectV(e.vm, cls, sig, dvm.NewVaList(e.vm, args)); o != nil {
 				ret = uint64(e.vm.Box(o))
@@ -993,7 +994,144 @@ const (
 
 func modeOf(idx, base int) callMode { return callMode(idx - base) }
 
-func (e *Emulator) callArgs(b emu.Backend, mode callMode, argPtr int) []uint64 {
+// jniParamKinds splits a JNI method descriptor such as "(ILjava/lang/String;[BD)V"
+// into one type character per parameter: the primitive's own letter, 'L' for an
+// object and '[' for an array. ok is false for a descriptor it cannot parse.
+func jniParamKinds(sig string) (kinds []byte, ok bool) {
+	if len(sig) < 2 || sig[0] != '(' {
+		return nil, false
+	}
+	for i := 1; i < len(sig); i++ {
+		switch c := sig[i]; c {
+		case ')':
+			return kinds, true
+		case 'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D':
+			kinds = append(kinds, c)
+		case 'L':
+			end := strings.IndexByte(sig[i:], ';')
+			if end < 0 {
+				return nil, false
+			}
+			kinds = append(kinds, 'L')
+			i += end
+		case '[':
+			for i < len(sig) && sig[i] == '[' {
+				i++
+			}
+			if i >= len(sig) {
+				return nil, false
+			}
+			if sig[i] == 'L' {
+				end := strings.IndexByte(sig[i:], ';')
+				if end < 0 {
+					return nil, false
+				}
+				i += end
+			}
+			kinds = append(kinds, '[')
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// promotedFP converts a variadic floating-point argument to the form VaList
+// expects. C promotes a float passed through "..." to double, so both 'F' and
+// 'D' arrive as a double; GetFloatArg reads float32 bits, GetDoubleArg float64.
+func promotedFP(kind byte, raw uint64) uint64 {
+	if kind == 'F' {
+		return uint64(math.Float32bits(float32(math.Float64frombits(raw))))
+	}
+	return raw
+}
+
+func (e *Emulator) readU64(addr uint64) uint64 {
+	v, err := e.be.MemRead(addr, 8)
+	if err != nil || len(v) < 8 {
+		return 0
+	}
+	return le64(v)
+}
+
+// callArgs decodes the Java arguments of a Call*Method / NewObject upcall into
+// one 64-bit slot per parameter, in declaration order.
+//
+// sig is the method descriptor. It decides where each argument lives: AAPCS64
+// passes float/double in V0..V7 (and va_list keeps them in a separate save
+// area), so reading only the general-purpose registers — which is all this used
+// to do — returned garbage for every floating-point parameter and shifted every
+// integer parameter after it. Without a usable descriptor the old layout
+// (16 general-purpose slots) is kept.
+func (e *Emulator) callArgs(b emu.Backend, mode callMode, argPtr int, sig string) []uint64 {
+	kinds, ok := jniParamKinds(sig)
+	if !ok {
+		return e.callArgsUntyped(b, mode, argPtr)
+	}
+	out := make([]uint64, len(kinds))
+	switch mode {
+	case modeA:
+		// jvalue[]: one 8-byte union per parameter; a jfloat is stored as float32.
+		p := e.jarg(b, argPtr)
+		if p == 0 {
+			return out
+		}
+		for i := range kinds {
+			out[i] = e.readU64(p + uint64(i)*8)
+		}
+	case modeV:
+		// AAPCS64 va_list { __stack, __gr_top, __vr_top, __gr_offs, __vr_offs }.
+		hdr, err := e.be.MemRead(e.jarg(b, argPtr), 32)
+		if err != nil || len(hdr) < 32 {
+			return out
+		}
+		stack, grTop, vrTop := le64(hdr[0:]), le64(hdr[8:]), le64(hdr[16:])
+		grOffs := int64(int32(binary.LittleEndian.Uint32(hdr[24:])))
+		vrOffs := int64(int32(binary.LittleEndian.Uint32(hdr[28:])))
+		for i, k := range kinds {
+			switch {
+			case (k == 'F' || k == 'D') && vrOffs < 0:
+				out[i] = promotedFP(k, e.readU64(uint64(int64(vrTop)+vrOffs)))
+				vrOffs += 16
+			case k == 'F' || k == 'D':
+				out[i] = promotedFP(k, e.readU64(stack))
+				stack += 8
+			case grOffs < 0:
+				out[i] = e.readU64(uint64(int64(grTop) + grOffs))
+				grOffs += 8
+			default:
+				out[i] = e.readU64(stack)
+				stack += 8
+			}
+		}
+	default:
+		// Variadic call: named arguments occupy X0..X(argPtr-1); the rest go to
+		// X(argPtr)..X7 or D0..D7 by class, then to the stack in order.
+		sp, _ := b.RegRead(emu.RegSP)
+		gp, fp := argPtr, 0
+		for i, k := range kinds {
+			switch {
+			case (k == 'F' || k == 'D') && fp < 8:
+				v, _ := b.RegRead(emu.RegD0 + emu.Reg(fp))
+				out[i] = promotedFP(k, v)
+				fp++
+			case k == 'F' || k == 'D':
+				out[i] = promotedFP(k, e.readU64(sp))
+				sp += 8
+			case gp <= 7:
+				out[i] = e.jarg(b, gp)
+				gp++
+			default:
+				out[i] = e.readU64(sp)
+				sp += 8
+			}
+		}
+	}
+	return out
+}
+
+// callArgsUntyped is the descriptor-less fallback: 16 general-purpose slots.
+func (e *Emulator) callArgsUntyped(b emu.Backend, mode callMode, argPtr int) []uint64 {
 	const wantArgs = 16
 	switch mode {
 	case modeV:
@@ -1039,7 +1177,7 @@ func (e *Emulator) callStaticInfo(b emu.Backend, mode callMode) (*dvm.Class, str
 	if mr == nil {
 		return nil, "", nil
 	}
-	args := e.callArgs(b, mode, 3)
+	args := e.callArgs(b, mode, 3, mr.m.Sig)
 	return mr.cls, mr.cls.Name + "->" + mr.m.Name + mr.m.Sig, dvm.NewVaList(e.vm, args)
 }
 
@@ -1060,7 +1198,7 @@ func (e *Emulator) callInstanceInfo(b emu.Backend, mode callMode, nonvirt bool) 
 	if targetCls == nil {
 		targetCls = mr.cls
 	}
-	args := e.callArgs(b, mode, argStart)
+	args := e.callArgs(b, mode, argStart, mr.m.Sig)
 	return obj, targetCls.Name + "->" + mr.m.Name + mr.m.Sig, dvm.NewVaList(e.vm, args)
 }
 

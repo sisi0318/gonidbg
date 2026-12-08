@@ -4,8 +4,11 @@ package emulator
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"testing"
 
+	"github.com/sisi0318/gonidbg/dvm"
 	"github.com/sisi0318/gonidbg/internal/emu"
 )
 
@@ -92,4 +95,161 @@ func TestCallocAfterFreeIsZero(t *testing.T) {
 			}
 		}
 	})
+}
+
+// argRecorder is a JNI handler that keeps the argument list of the last
+// CallIntMethod* upcall.
+type argRecorder struct {
+	dvm.AbstractJni
+	sig  string
+	args *dvm.VaList
+}
+
+func (r *argRecorder) CallIntMethodV(vm *dvm.VM, obj *dvm.Object, sig string, a *dvm.VaList) int32 {
+	r.sig, r.args = sig, a
+	return 1
+}
+
+// writeCode places AArch64 instruction words in a fresh executable page.
+func writeCode(t *testing.T, e *Emulator, words ...uint32) uint64 {
+	t.Helper()
+	buf := make([]byte, 4*len(words))
+	for i, w := range words {
+		binary.LittleEndian.PutUint32(buf[4*i:], w)
+	}
+	addr := e.Alloc(0x1000, ProtAll)
+	if err := e.WriteBytes(addr, buf); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+// jniTailCall assembles `f(env, ...)` that runs pre and then tail-calls slot of
+// the JNIEnv function table, leaving every argument register as it found it:
+//
+//	ldr x8, [x0] ; ldr x8, [x8, #slot*8] ; <pre> ; br x8
+func jniTailCall(t *testing.T, e *Emulator, slot uint32, pre ...uint32) uint64 {
+	words := []uint32{0xf9400008, 0xf9400108 | slot<<10}
+	words = append(words, pre...)
+	return writeCode(t, e, append(words, 0xd61f0100)...)
+}
+
+// Floating-point arguments of a Java upcall live in D0..D7 (or the va_list's
+// vector save area), not in the integer registers. They used to be decoded
+// from the integer registers only, so a (DI) method saw garbage for the double
+// and the wrong register for the int.
+func TestJNICallFloatingPointArgs(t *testing.T) {
+	const (
+		fmovD0 = 0x1e609000 // fmov d0, #2.5
+		fmovD1 = 0x1e6f1001 // fmov d1, #1.5
+		long   = 0x1122334455
+	)
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		rec := &argRecorder{}
+		e.vm.SetJni(rec)
+		env := e.JNIEnv()
+		cls := e.vm.ResolveClass("com/x/T")
+		obj := uint64(e.vm.NewObject(cls, nil))
+		method := func(sig string) uint64 {
+			m := cls.MethodID(e.vm, "f", sig, false)
+			e.methods[m.ID] = &methodRef{cls: cls, m: m}
+			return uint64(m.ID)
+		}
+		call := func(fn uint64, args ...uint64) *dvm.VaList {
+			t.Helper()
+			rec.args = nil
+			if _, err := e.CallFunc(fn, args...); err != nil {
+				t.Fatal(err)
+			}
+			if rec.args == nil {
+				t.Fatal("CallIntMethod never reached the JNI handler")
+			}
+			return rec.args
+		}
+		checkMixed := func(a *dvm.VaList) {
+			t.Helper()
+			if d, i, f, j := a.GetDoubleArg(0), a.GetIntArg(1), a.GetFloatArg(2), a.GetLongArg(3); d != 2.5 || i != 7 || f != 1.5 || j != long {
+				t.Errorf("(DIFJ) decoded as %v, %d, %v, %#x; want 2.5, 7, 1.5, %#x", d, i, f, j, int64(long))
+			}
+		}
+
+		t.Run("variadic", func(t *testing.T) {
+			fn := jniTailCall(t, e, 49, fmovD0, fmovD1) // CallIntMethod
+			checkMixed(call(fn, env, obj, method("(DIFJ)I"), 7, long))
+		})
+		t.Run("variadic stack spill", func(t *testing.T) {
+			// Five ints fit X3..X7; the sixth and seventh are on the stack. The
+			// double in between must not consume an integer slot.
+			fn := jniTailCall(t, e, 49, fmovD0)
+			a := call(fn, env, obj, method("(IIIDIIII)I"), 1, 2, 3, 4, 5, 6, 7)
+			want := []int32{1, 2, 3, 0, 4, 5, 6, 7}
+			for i, w := range want {
+				if i == 3 {
+					if d := a.GetDoubleArg(3); d != 2.5 {
+						t.Errorf("arg 3 = %v, want 2.5", d)
+					}
+					continue
+				}
+				if g := a.GetIntArg(i); g != w {
+					t.Errorf("arg %d = %d, want %d", i, g, w)
+				}
+			}
+		})
+		t.Run("va_list", func(t *testing.T) {
+			// va_list as va_start leaves it after the three named arguments:
+			// X3..X7 in the general save area, D0.. in the vector save area.
+			area := e.Malloc(0x200)
+			gr, vr, stack := area, area+0x40, area+0x100
+			put := func(addr, v uint64) { _ = e.WriteU64(addr, v) }
+			for i, v := range []uint64{7, long, 8, 9, 10} { // X3..X7
+				put(gr+uint64(3+i)*8, v)
+			}
+			put(vr, math.Float64bits(2.5))
+			put(vr+16, math.Float64bits(1.5))
+			put(stack, 11) // sixth integer argument
+			va := area + 0x180
+			put(va, stack)
+			put(va+8, gr+64)
+			put(va+16, vr+128)
+			_ = e.WriteU32(va+24, uint32(0x100000000-(8-3)*8)) // __gr_offs = -40
+			_ = e.WriteU32(va+28, uint32(0x100000000-128))     // __vr_offs = -128
+			fn := jniTailCall(t, e, 50)                        // CallIntMethodV
+			a := call(fn, env, obj, method("(DIFJIIII)I"), va)
+			checkMixed(a)
+			for i, w := range []int32{8, 9, 10, 11} {
+				if g := a.GetIntArg(4 + i); g != w {
+					t.Errorf("arg %d = %d, want %d", 4+i, g, w)
+				}
+			}
+		})
+		t.Run("jvalue array", func(t *testing.T) {
+			arr := e.Malloc(64)
+			_ = e.WriteU64(arr, math.Float64bits(2.5))
+			_ = e.WriteU64(arr+8, 7)
+			_ = e.WriteU64(arr+16, uint64(math.Float32bits(1.5)))
+			_ = e.WriteU64(arr+24, long)
+			fn := jniTailCall(t, e, 51) // CallIntMethodA
+			checkMixed(call(fn, env, obj, method("(DIFJ)I"), arr))
+		})
+	})
+}
+
+func TestJNIParamKinds(t *testing.T) {
+	for sig, want := range map[string]string{
+		"()V":                         "",
+		"(I)V":                        "I",
+		"(DIFJ)I":                     "DIFJ",
+		"(Ljava/lang/String;[B[[DZ)V": "L[[Z",
+		"([Ljava/lang/Object;I)V":     "[I",
+	} {
+		got, ok := jniParamKinds(sig)
+		if !ok || string(got) != want {
+			t.Errorf("jniParamKinds(%q) = %q, %v; want %q", sig, got, ok, want)
+		}
+	}
+	for _, bad := range []string{"", "I", "(I", "(Ljava/lang/String)V", "(Q)V", "(["} {
+		if _, ok := jniParamKinds(bad); ok {
+			t.Errorf("jniParamKinds(%q) accepted a malformed descriptor", bad)
+		}
+	}
 }
