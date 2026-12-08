@@ -178,6 +178,7 @@ type Context struct {
 	nextFd     int32
 	pipes      map[int][]byte
 	nextPipeID int
+	nextOrphan int               // numbers orphanPrefix keys
 	wfiles     map[string][]byte // writable in-memory FS overlay
 	deleted    map[string]bool   // unlinked paths
 	dirs       map[string]bool   // directories created via mkdirat
@@ -217,6 +218,17 @@ type openFile struct {
 	pipeID   int
 	eventVal uint64
 	writable bool // backed by Context.wfiles[path]
+	// unlinkedFrom is the path this file had before it was unlinked while open
+	// (path is then an orphanPrefix key).
+	unlinkedFrom string
+}
+
+// name is the path to show for f (readlink on /proc/self/fd, strace).
+func (f *openFile) name() string {
+	if f.unlinkedFrom != "" {
+		return f.unlinkedFrom + " (deleted)"
+	}
+	return f.path
 }
 
 func (c *Context) fdTable() map[int32]*openFile {
@@ -252,6 +264,7 @@ type State struct {
 	files      map[int32]*openFile
 	pipes      map[int][]byte
 	nextPipeID int
+	nextOrphan int
 	wfiles     map[string][]byte
 	deleted    map[string]bool
 	dirs       map[string]bool
@@ -266,6 +279,7 @@ func (c *Context) Snapshot() State {
 		exitCode:   c.ExitCode,
 		nextFd:     c.nextFd,
 		nextPipeID: c.nextPipeID,
+		nextOrphan: c.nextOrphan,
 		files:      copyFiles(c.files),
 		pipes:      copyPipes(c.pipes),
 		wfiles:     copyWfiles(c.wfiles),
@@ -298,6 +312,7 @@ func (c *Context) Restore(st State) {
 	c.ExitCode = st.exitCode
 	c.nextFd = st.nextFd
 	c.nextPipeID = st.nextPipeID
+	c.nextOrphan = st.nextOrphan
 	c.files = copyFiles(st.files)
 	c.pipes = copyPipes(st.pipes)
 	c.wfiles = copyWfiles(st.wfiles)
@@ -319,10 +334,18 @@ func copyFiles(in map[int32]*openFile) map[int32]*openFile {
 	if in == nil {
 		return nil
 	}
+	// Descriptors made by dup share one open file description; keep them
+	// sharing in the copy.
 	out := make(map[int32]*openFile, len(in))
+	seen := make(map[*openFile]*openFile, len(in))
 	for k, v := range in {
-		f := *v
-		out[k] = &f
+		cp := seen[v]
+		if cp == nil {
+			f := *v
+			cp = &f
+			seen[v] = cp
+		}
+		out[k] = cp
 	}
 	return out
 }
@@ -1008,14 +1031,23 @@ func (c *Context) resolveAt(dirfd uint64, addr uint64) string {
 
 // open flags (asm-generic).
 const (
-	oWRONLY    = 0x1
-	oRDWR      = 0x2
-	oCREAT     = 0x40
-	oTRUNC     = 0x200
-	oAPPEND    = 0x400
-	oDIRECTORY = 0x10000 // AArch64 O_DIRECTORY is 040000 (0x4000) in asm/fcntl.h!
-	oDIR_ARM64 = 0x4000
+	oWRONLY = 0x1
+	oRDWR   = 0x2
+	oCREAT  = 0x40
+	oEXCL   = 0x80
+	oTRUNC  = 0x200
+	oAPPEND = 0x400
+	// AArch64 asm/fcntl.h: O_DIRECTORY is 040000. (0x10000, its value on x86,
+	// is O_DIRECT here; treating that as O_DIRECTORY too made every
+	// open(file, O_DIRECT) fail with ENOTDIR.)
+	oDIRECTORY = 0x4000
 )
+
+// orphanPrefix starts the overlay key of a file that was unlinked (or replaced
+// by a rename) while still open. The overlay is keyed by path, so the data is
+// moved under a key no path can resolve to and stays reachable through the open
+// descriptors only, which is what an unlinked inode is.
+const orphanPrefix = "\x00unlinked/"
 
 func (c *Context) wstore() map[string][]byte {
 	if c.wfiles == nil {
@@ -1046,6 +1078,11 @@ func (c *Context) isDir(p string) bool {
 func sysOpenat(c *Context, a [6]uint64) int64 {
 	p := c.resolveAt(a[0], a[1])
 	flags := uint32(a[2])
+	if p == "" {
+		// An empty (or unreadable) path names nothing. It used to fall through
+		// to isDir(""), which is true as soon as the overlay holds any file.
+		return -ENOENT
+	}
 
 	switch p {
 	case "/dev/null":
@@ -1066,24 +1103,28 @@ func sysOpenat(c *Context, a [6]uint64) int64 {
 		}
 		return int64(fd)
 	}
-	if flags&(oDIRECTORY|oDIR_ARM64) != 0 {
+	if flags&oDIRECTORY != 0 {
 		return -ENOTDIR
 	}
 
 	if flags&(oWRONLY|oRDWR|oCREAT) != 0 {
 		w := c.wstore()
-		if _, ok := w[p]; !ok {
-			// Seed from VFS if modifying an existing read-only file without O_TRUNC.
-			if flags&oTRUNC == 0 && !c.deleted[p] && c.VFS != nil {
-				if orig, err := c.VFS.Read(p); err == nil {
-					w[p] = append([]byte(nil), orig...)
-				} else {
-					w[p] = nil
-				}
-			} else {
-				w[p] = nil
+		_, inOverlay := w[p]
+		var seed []byte
+		inVFS := false
+		if !inOverlay && !c.deleted[p] && c.VFS != nil {
+			if orig, err := c.VFS.Read(p); err == nil {
+				seed, inVFS = orig, true
 			}
-		} else if flags&oTRUNC != 0 {
+		}
+		if flags&(oCREAT|oEXCL) == oCREAT|oEXCL && (inOverlay || inVFS) {
+			return -EEXIST
+		}
+		switch {
+		case !inOverlay && flags&oTRUNC == 0:
+			// Seed from VFS if modifying an existing read-only file without O_TRUNC.
+			w[p] = append([]byte(nil), seed...)
+		case !inOverlay || flags&oTRUNC != 0:
 			w[p] = nil
 		}
 		if c.deleted != nil {
@@ -1247,13 +1288,42 @@ func sysClose(c *Context, a [6]uint64) int64 {
 			return -EBADF
 		}
 	}
-	delete(c.fdTable(), fd)
+	c.closeFd(fd)
 	return 0
 }
 
-func cloneOpenFile(f *openFile) *openFile {
-	cp := *f
-	return &cp
+// closeFd drops fd from the table, and the data of an unlinked file once its
+// last descriptor is gone.
+func (c *Context) closeFd(fd int32) {
+	t := c.fdTable()
+	f := t[fd]
+	delete(t, fd)
+	if f == nil || !strings.HasPrefix(f.path, orphanPrefix) {
+		return
+	}
+	for _, other := range t {
+		if other.path == f.path {
+			return
+		}
+	}
+	delete(c.wfiles, f.path)
+}
+
+// orphan keeps data, the overlay contents p held until now, reachable for the
+// descriptors already open on p after the path stops naming it.
+func (c *Context) orphan(p string, data []byte) {
+	key := ""
+	for _, f := range c.files {
+		if !f.writable || f.path != p {
+			continue
+		}
+		if key == "" {
+			c.nextOrphan++
+			key = orphanPrefix + strconv.Itoa(c.nextOrphan)
+			c.wstore()[key] = data
+		}
+		f.path, f.unlinkedFrom = key, p
+	}
 }
 
 func sysDup(c *Context, a [6]uint64) int64 {
@@ -1265,7 +1335,9 @@ func sysDup(c *Context, a [6]uint64) int64 {
 	if f == nil {
 		return -EBADF
 	}
-	return int64(c.allocFd(cloneOpenFile(f)))
+	// dup shares the open file description — offset and status flags — with
+	// the original; only the descriptor number is new.
+	return int64(c.allocFd(f))
 }
 
 func sysDup3(c *Context, a [6]uint64) int64 {
@@ -1282,7 +1354,8 @@ func sysDup3(c *Context, a [6]uint64) int64 {
 			return -EBADF
 		}
 	}
-	c.fdTable()[newfd] = cloneOpenFile(src)
+	c.closeFd(newfd)
+	c.fdTable()[newfd] = src
 	return int64(newfd)
 }
 
@@ -1304,7 +1377,7 @@ func sysFcntl(c *Context, a [6]uint64) int64 {
 		t := c.fdTable()
 		for cand := minFd; cand < minFd+4096; cand++ {
 			if _, busy := t[cand]; !busy {
-				t[cand] = cloneOpenFile(f)
+				t[cand] = f
 				return int64(cand)
 			}
 		}
@@ -1378,10 +1451,42 @@ func sysFtruncate(c *Context, a [6]uint64) int64 {
 	return 0
 }
 
+// renameDir renames a directory made with mkdirat, carrying along everything
+// the overlay holds beneath it.
+func (c *Context) renameDir(oldP, newP string) {
+	moved := func(p string) (string, bool) {
+		if p == oldP {
+			return newP, true
+		}
+		if strings.HasPrefix(p, oldP+"/") {
+			return newP + p[len(oldP):], true
+		}
+		return "", false
+	}
+	for d := range c.dirs {
+		if to, ok := moved(d); ok {
+			delete(c.dirs, d)
+			c.dirs[to] = true
+		}
+	}
+	for k, data := range c.wfiles {
+		if to, ok := moved(k); ok {
+			delete(c.wfiles, k)
+			c.wfiles[to] = data
+		}
+	}
+	for _, f := range c.files {
+		if to, ok := moved(f.path); ok {
+			f.path = to
+		}
+	}
+}
+
 func sysUnlinkat(c *Context, a [6]uint64) int64 {
 	p := c.resolveAt(a[0], a[1])
-	if _, ok := c.wstore()[p]; ok {
+	if data, ok := c.wstore()[p]; ok {
 		delete(c.wfiles, p)
+		c.orphan(p, data) // descriptors open on it keep working
 		if c.deleted == nil {
 			c.deleted = map[string]bool{}
 		}
@@ -1405,12 +1510,36 @@ func sysUnlinkat(c *Context, a [6]uint64) int64 {
 func sysRenameat(c *Context, a [6]uint64) int64 {
 	oldP := c.resolveAt(a[0], a[1])
 	newP := c.resolveAt(a[2], a[3])
+	if oldP == newP {
+		// Renaming a file onto itself does nothing. (It used to store the data
+		// under the new name and then delete the old one — the same key.)
+		if _, _, _, ok := c.pathExists(oldP); ok {
+			return 0
+		}
+		return -ENOENT
+	}
 	if data, ok := c.wstore()[oldP]; ok {
+		if displaced, had := c.wfiles[newP]; had {
+			c.orphan(newP, displaced)
+		}
 		c.wfiles[newP] = data
 		delete(c.wfiles, oldP)
-		if c.deleted != nil {
-			delete(c.deleted, newP)
+		// Descriptors follow the file to its new name; left on the old one,
+		// the next write through them would recreate it.
+		for _, f := range c.files {
+			if f.writable && f.path == oldP {
+				f.path = newP
+			}
 		}
+		if c.deleted == nil {
+			c.deleted = map[string]bool{}
+		}
+		c.deleted[oldP] = true // do not fall back to a read-only copy of it
+		delete(c.deleted, newP)
+		return 0
+	}
+	if c.dirs[oldP] {
+		c.renameDir(oldP, newP)
 		return 0
 	}
 	if c.VFS != nil && !c.deleted[oldP] {
@@ -1915,7 +2044,7 @@ func sysReadlinkat(c *Context, a [6]uint64) int64 {
 		if fdNum >= 0 && fdNum <= 2 {
 			target = "/dev/pts/0"
 		} else if f := c.fdTable()[int32(fdNum)]; f != nil {
-			target = f.path
+			target = f.name()
 		} else {
 			return -ENOENT
 		}
