@@ -34,6 +34,42 @@ func (r Region) End() uint64 { return r.Addr + r.Size }
 type Space struct {
 	regions []Region
 	mmapTop uint64
+	// reserved are address ranges the embedder maps itself (import stubs, the
+	// main stack, TLS). They are not regions — they never show up in Regions()
+	// and cannot be unmapped through the Space — but Mmap must steer around
+	// them, or the arena grows straight into them.
+	reserved []Region
+}
+
+// Reserve marks [addr, addr+size) as taken by something outside the allocator
+// so Mmap never places a mapping there.
+func (s *Space) Reserve(addr, size uint64, desc string) {
+	addr &^= PageSize - 1
+	size = pageUp(size)
+	if size == 0 || addr+size < addr {
+		return
+	}
+	s.reserved = append(s.reserved, Region{Addr: addr, Size: size, Desc: desc})
+	sort.Slice(s.reserved, func(i, j int) bool { return s.reserved[i].Addr < s.reserved[j].Addr })
+}
+
+// occupied returns the regions merged with the reserved ranges, by address.
+func (s *Space) occupied() []Region {
+	if len(s.reserved) == 0 {
+		return s.regions
+	}
+	out := make([]Region, 0, len(s.regions)+len(s.reserved))
+	i, j := 0, 0
+	for i < len(s.regions) || j < len(s.reserved) {
+		if j == len(s.reserved) || (i < len(s.regions) && s.regions[i].Addr <= s.reserved[j].Addr) {
+			out = append(out, s.regions[i])
+			i++
+		} else {
+			out = append(out, s.reserved[j])
+			j++
+		}
+	}
+	return out
 }
 
 func NewSpace() *Space { return &Space{mmapTop: MmapBase} }
@@ -69,12 +105,13 @@ func (s *Space) Mmap(size uint64, prot int, desc string) uint64 {
 	}
 
 	cursor := uint64(MmapBase)
-	idx := sort.Search(len(s.regions), func(i int) bool { return s.regions[i].End() > MmapBase })
-	for i := idx; i < len(s.regions); i++ {
-		r := s.regions[i]
+	occ := s.occupied()
+	idx := sort.Search(len(occ), func(i int) bool { return occ[i].End() > MmapBase })
+	for i := idx; i < len(occ); i++ {
+		r := occ[i]
 		if r.Addr >= s.mmapTop {
 			if s.mmapTop > cursor && s.mmapTop-cursor >= size {
-				s.insertAt(i, Region{cursor, size, prot, desc})
+				s.insertSorted(Region{cursor, size, prot, desc})
 				return cursor
 			}
 			// Do not collide with any fixed region mapped at or above mmapTop.
@@ -84,7 +121,7 @@ func (s *Space) Mmap(size uint64, prot int, desc string) uint64 {
 				}
 				if cursor+size <= r.Addr {
 					s.mmapTop = cursor + size
-					s.insertAt(i, Region{cursor, size, prot, desc})
+					s.insertSorted(Region{cursor, size, prot, desc})
 					return cursor
 				}
 			}
@@ -92,7 +129,7 @@ func (s *Space) Mmap(size uint64, prot int, desc string) uint64 {
 			continue
 		}
 		if r.Addr > cursor && r.Addr-cursor >= size {
-			s.insertAt(i, Region{cursor, size, prot, desc})
+			s.insertSorted(Region{cursor, size, prot, desc})
 			return cursor
 		}
 		if r.End() > cursor {

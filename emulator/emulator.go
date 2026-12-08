@@ -437,6 +437,11 @@ func New(cfg Config) (_ *Emulator, err error) {
 		jniScratch:   map[uint64]bool{},
 		staticFields: map[string]uint64{},
 	}
+	// These three are mapped on the engine directly, below; tell the mmap arena
+	// (which starts at 0x40000000) so it grows around them instead of into them.
+	e.mem.Reserve(stubBase, stubSize, "stubs")
+	e.mem.Reserve(stackBase, stackSize, "stack")
+	e.mem.Reserve(tlsBase, tlsSize, "tls")
 	e.fs.SetMapsGen(e.formatMaps)
 	if cfg.FileResolver != nil {
 		e.fs.SetFallback(cfg.FileResolver)

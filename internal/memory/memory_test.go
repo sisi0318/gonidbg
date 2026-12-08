@@ -81,3 +81,38 @@ func TestMmapReusesFreedHoleAndPartialProtect(t *testing.T) {
 			rHead.Prot, rMid.Prot, rTail.Prot, ProtRW, ProtRX, ProtRW)
 	}
 }
+
+// Mmap must steer around reserved ranges, both when the arena reaches one and
+// when a request is too large for the gap in front of it.
+func TestMmapAvoidsReservedRanges(t *testing.T) {
+	s := NewSpace()
+	const resAt, resSize = MmapBase + 0x3000, 0x2000
+	s.Reserve(resAt, resSize, "stubs")
+	overlaps := func(addr, size uint64) bool { return addr < resAt+resSize && resAt < addr+size }
+
+	if a := s.Mmap(0x2000, ProtRW, "a"); a != MmapBase {
+		t.Fatalf("first mmap = %#x, want %#x", a, uint64(MmapBase))
+	}
+	// One page is left before the reservation; two pages do not fit there.
+	b := s.Mmap(0x2000, ProtRW, "b")
+	if overlaps(b, 0x2000) || b != resAt+resSize {
+		t.Errorf("2-page mmap = %#x, want it right after the reservation at %#x", b, uint64(resAt+resSize))
+	}
+	// A single page still fits in the gap before it.
+	if c := s.Mmap(0x1000, ProtRW, "c"); c != MmapBase+0x2000 {
+		t.Errorf("1-page mmap = %#x, want the gap at %#x", c, uint64(MmapBase+0x2000))
+	}
+	for i := 0; i < 16; i++ {
+		if a := s.Mmap(0x1000, ProtRW, "fill"); overlaps(a, 0x1000) {
+			t.Fatalf("mmap %d landed inside the reservation: %#x", i, a)
+		}
+	}
+	for _, r := range s.Regions() {
+		if r.Desc == "stubs" {
+			t.Error("a reservation is listed as a region")
+		}
+	}
+	if err := s.Map(MmapBase+0x100000, ^uint64(0)-0x10000, ProtRW, "wrap"); err == nil {
+		t.Error("Map accepted a range that wraps the address space")
+	}
+}

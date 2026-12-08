@@ -547,3 +547,31 @@ func TestReadCStrAtEndOfMapping(t *testing.T) {
 		}
 	})
 }
+
+// The mmap arena starts 512 MiB below the import-stub region and used not to
+// know about it, so a reservation that reached it failed and a guest could not
+// map more than 512 MiB in total.
+func TestLargeMmapGoesAroundFixedRegions(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, e *Emulator) {
+		const length, mapPrivateAnon = 640 << 20, 0x22
+		r, err := e.CallSymbol("mmap", 0, length, 0 /* PROT_NONE */, mapPrivateAnon, ^uint64(0), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r == ^uint64(0) {
+			t.Fatal("mmap(640 MiB) = MAP_FAILED")
+		}
+		for _, fixed := range [][2]uint64{{stubBase, stubSize}, {stackBase, stackSize}, {tlsBase, tlsSize}} {
+			if r < fixed[0]+fixed[1] && fixed[0] < r+length {
+				t.Errorf("mapping [%#x, +%#x) overlaps the fixed region at %#x", r, uint64(length), fixed[0])
+			}
+		}
+		// Stubs and stack still work: slen goes through the PLT into libc.
+		if n, err := e.CallSymbol("slen", e.WriteCStringAlloc("still here")); err != nil || n != 10 {
+			t.Errorf("slen after the large mapping = %d, %v", n, err)
+		}
+		if rc, err := e.CallSymbol("munmap", r, length); err != nil || rc != 0 {
+			t.Errorf("munmap = %d, %v", rc, err)
+		}
+	})
+}
