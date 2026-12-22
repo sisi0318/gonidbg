@@ -165,13 +165,15 @@ type Context struct {
 	Strace  io.Writer // optional clean strace logger (independent of Verbose)
 	// Epoch, if non-zero, pins gettimeofday/clock_gettime to this fixed Unix time
 	// (seconds) instead of the host clock — for deterministic, reproducible runs.
+	// Only AdvanceClock moves it.
 	Epoch int64
 	// RandSeed, if non-zero, pins getrandom (and /dev/urandom) to a ChaCha8
 	// stream seeded with it instead of host entropy.
 	RandSeed int64
 
-	brkCur   uint64 // current program break (0 = uninitialized)
-	Exited   bool   // guest called exit/exit_group
+	slept    time.Duration // sleeps added to a pinned clock (AdvanceClock)
+	brkCur   uint64        // current program break (0 = uninitialized)
+	Exited   bool          // guest called exit/exit_group
 	ExitCode int
 
 	files      map[int32]*openFile
@@ -257,6 +259,7 @@ func (c *Context) allocFd(of *openFile) int32 {
 
 // State is the mutable per-run kernel state captured by Snapshot and rewound by Restore.
 type State struct {
+	slept      time.Duration
 	brkCur     uint64
 	exited     bool
 	exitCode   int
@@ -274,6 +277,7 @@ type State struct {
 // Snapshot deep-copies the mutable kernel state.
 func (c *Context) Snapshot() State {
 	st := State{
+		slept:      c.slept,
 		brkCur:     c.brkCur,
 		exited:     c.Exited,
 		exitCode:   c.ExitCode,
@@ -307,6 +311,7 @@ func (c *Context) Restore(st State) {
 	if cur, tgt := c.BrkTop(), brkTopOf(st.brkCur); cur > tgt {
 		_ = c.B.MemUnmap(tgt, cur-tgt)
 	}
+	c.slept = st.slept
 	c.brkCur = st.brkCur
 	c.Exited = st.exited
 	c.ExitCode = st.exitCode
@@ -387,7 +392,9 @@ func copyBoolMap(in map[string]bool) map[string]bool {
 // (negative = -errno).
 type Handler func(c *Context, args [6]uint64) int64
 
-// table maps syscall number -> handler.
+// table maps syscall number -> handler. futex, nanosleep, clock_nanosleep and
+// sched_yield are not here: they block or switch threads, so the emulator's
+// scheduler services them before Dispatch.
 var table = map[uint64]Handler{
 	SYS_getpid:  func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
 	SYS_getppid: func(c *Context, _ [6]uint64) int64 { return 1 },
@@ -405,7 +412,6 @@ var table = map[uint64]Handler{
 	SYS_getegid:         func(c *Context, _ [6]uint64) int64 { return 10000 },
 	SYS_getresuid:       sysGetresugid,
 	SYS_getresgid:       sysGetresugid,
-	SYS_sched_yield:     func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_set_tid_address: func(c *Context, _ [6]uint64) int64 { return int64(c.Pid) },
 	SYS_set_robust_list: func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_rt_sigaction:    func(c *Context, _ [6]uint64) int64 { return 0 },
@@ -415,8 +421,6 @@ var table = map[uint64]Handler{
 	SYS_madvise:         sysMadvise,
 	SYS_fsync:           func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_fdatasync:       func(c *Context, _ [6]uint64) int64 { return 0 },
-	SYS_nanosleep:       func(c *Context, _ [6]uint64) int64 { return 0 },
-	SYS_clock_nanosleep: func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_ptrace:          func(c *Context, _ [6]uint64) int64 { return -EPERM },
 	SYS_kill:            func(c *Context, _ [6]uint64) int64 { return 0 },
 	SYS_tkill:           func(c *Context, _ [6]uint64) int64 { return 0 },
@@ -484,7 +488,6 @@ var table = map[uint64]Handler{
 	SYS_sysinfo:           sysSysinfo,
 	SYS_getrandom:         sysGetrandom,
 	SYS_prlimit64:         sysPrlimit64,
-	SYS_futex:             sysFutex,
 	SYS_ioctl:             sysIoctl,
 	SYS_statx:             sysStatx,
 	SYS_sched_getaffinity: sysSchedGetaffinity,
@@ -1758,15 +1761,6 @@ func sysGetresugid(c *Context, a [6]uint64) int64 {
 	return 0
 }
 
-func sysFutex(c *Context, a [6]uint64) int64 {
-	op := a[1] & 0x7f
-	if c.Verbose {
-		name := map[uint64]string{0: "WAIT", 1: "WAKE", 9: "WAKE_OP", 6: "WAIT_BITSET", 7: "WAKE_BITSET"}[op]
-		fmt.Printf("[futex] uaddr=0x%x op=%d(%s) val=%d\n", a[0], op, name, a[2])
-	}
-	return 0
-}
-
 func sysExit(c *Context, a [6]uint64) int64 {
 	c.Exited = true
 	c.ExitCode = int(int32(a[0]))
@@ -1799,15 +1793,27 @@ func sysBrk(c *Context, a [6]uint64) int64 {
 	return int64(want)
 }
 
-func (c *Context) nowTime() time.Time {
+// Now is the guest's idea of the current time.
+func (c *Context) Now() time.Time {
 	if c.Epoch != 0 {
-		return time.Unix(c.Epoch, 0)
+		return time.Unix(c.Epoch, 0).Add(c.slept)
 	}
 	return time.Now()
 }
 
+// AdvanceClock accounts for a sleep of d that the emulator skipped. Only a
+// pinned clock needs it: it would otherwise stand still, and a guest that sleeps
+// until some time has passed would never get there. The host clock is left alone
+// because it moves by itself; adding skipped sleeps to it would make the guest
+// run ahead of real time, further with every call.
+func (c *Context) AdvanceClock(d time.Duration) {
+	if c.Epoch != 0 && d > 0 {
+		c.slept += d
+	}
+}
+
 func sysClockGettime(c *Context, a [6]uint64) int64 {
-	now := c.nowTime()
+	now := c.Now()
 	var b [16]byte
 	binary.LittleEndian.PutUint64(b[0:], uint64(now.Unix()))
 	binary.LittleEndian.PutUint64(b[8:], uint64(now.Nanosecond()))
@@ -1830,7 +1836,7 @@ func sysClockGetres(c *Context, a [6]uint64) int64 {
 
 func sysGettimeofday(c *Context, a [6]uint64) int64 {
 	if a[0] != 0 {
-		now := c.nowTime()
+		now := c.Now()
 		var b [16]byte
 		binary.LittleEndian.PutUint64(b[0:], uint64(now.Unix()))
 		binary.LittleEndian.PutUint64(b[8:], uint64(now.Nanosecond()/1000))

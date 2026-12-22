@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/sisi0318/gonidbg/dvm"
 	"github.com/sisi0318/gonidbg/internal/emu"
@@ -38,6 +39,7 @@ type Snapshot struct {
 	props        map[string]string
 	dlStrCache   map[string]uint64
 	nextFiberID  int
+	schedNow     time.Duration
 	link         linkSnapshot
 }
 
@@ -248,6 +250,7 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 		props:        props,
 		dlStrCache:   dlStrCache,
 		nextFiberID:  e.nextFiberID,
+		schedNow:     e.schedNow,
 		link:         e.snapshotLink(),
 	}, nil
 }
@@ -351,10 +354,9 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 	}
 	e.dlErr = ""
 	e.fibers = nil
-	e.curFiber = nil
 	e.nextFiberID = snap.nextFiberID
-	e.threadCap, e.threadOps, e.yieldReason, e.yieldAddr = 0, 0, 0, 0
-	e.scCount = 0
+	e.slice, e.hostWaiters, e.schedNow = sliceState{}, nil, snap.schedNow
+	e.scCount, e.schedOps, e.stuckWaits = 0, 0, 0
 	e.pendingExc = false
 	e.arrayPins = map[uint64]dvm.Ref{}
 	e.jniScratch = map[uint64]bool{}

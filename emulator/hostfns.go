@@ -300,24 +300,42 @@ func hostPthreadCreate(e *Emulator, b emu.Backend) {
 	_ = b.RegWrite(emu.RegX0, 0)
 }
 
-// hostPthreadJoin(thread, void** retval) returns the fiber's result if it has
-// completed, and NULL otherwise.
+// hostPthreadJoin(thread, void** retval) waits for the thread to finish, running
+// it and any others meanwhile, and stores its result. If the thread can never
+// finish (it waits for something nobody is left to do) it returns EDEADLK.
 func hostPthreadJoin(e *Emulator, b emu.Backend) {
 	tid, _ := b.RegRead(emu.RegX0)
 	retp, _ := b.RegRead(emu.RegX1)
-	var result uint64
+	var result, rc uint64
 	f := e.fiberByHandle(tid)
-	if f != nil && f.state == fsDone {
+	if f != nil && f.state != fsDone && f != e.slice.fiber {
+		if e.canSuspend() {
+			// Suspend the caller; it makes this call again once f is done.
+			pc, _ := b.RegRead(emu.RegPC)
+			e.slice.join, e.slice.retry = f, pc-4
+			e.suspend(b, yieldJoin)
+			return
+		}
+		switch e.blockOn(b, fmt.Sprintf("in pthread_join of thread %d", f.id), noTimeout,
+			func() bool { return f.state == fsDone }) {
+		case schedAborted, schedExhausted:
+			return
+		}
+	}
+	switch {
+	case f == nil:
+	case f.state == fsDone:
 		result = f.ret
 		e.forgetFiber(f) // joined: nothing can ask about it again
-	} else if f != nil && e.cfg.Verbose {
-		fmt.Printf("[pthread_join] fiber %d has not run yet — returning *retval=NULL "+
-			"(drive RunThreads between top-level calls to let it run)\n", f.id)
+	default:
+		const edeadlk = 35
+		rc = edeadlk
+		e.logf("[pthread_join] thread %d is blocked for good — returning EDEADLK", f.id)
 	}
 	if retp != 0 {
 		_ = putU64(b, retp, result)
 	}
-	_ = b.RegWrite(emu.RegX0, 0)
+	_ = b.RegWrite(emu.RegX0, rc)
 }
 
 func hostRet0(e *Emulator, b emu.Backend) { _ = b.RegWrite(emu.RegX0, 0) }

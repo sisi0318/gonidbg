@@ -96,19 +96,21 @@ type Config struct {
 	Verbose bool
 	// Epoch, if non-zero, pins the guest clock (gettimeofday/clock_gettime) to this
 	// fixed Unix time (seconds) instead of the host clock — for deterministic,
-	// reproducible runs.
+	// reproducible runs. It moves only when the calling guest thread sleeps or a
+	// wait of its times out, by exactly that long.
 	Epoch int64
 	// RandSeed, if non-zero, pins getrandom to a ChaCha8 stream seeded with it
 	// instead of host entropy. Leave zero for real randomness.
 	RandSeed int64
 	// MaxSyscalls bounds how many Linux syscalls one guest call may make before
 	// it is stopped as a runaway. Zero means the default (200000); negative
-	// means no limit.
+	// means no limit. Waits, sleeps and yields are counted separately, against
+	// the same limit.
 	MaxSyscalls int
 	// CallTimeout, if positive, is the longest a top-level guest call (CallFunc,
-	// CallSymbol, CallNative*, an initializer, JNI_OnLoad) may run before
-	// emulation is stopped and the call fails with ErrCallTimeout. Zero means no
-	// limit: a guest that loops forever then never returns.
+	// CallSymbol, CallNative*, an initializer, JNI_OnLoad) or a RunThreads may
+	// run before emulation is stopped and the call fails with ErrCallTimeout.
+	// Zero means no limit: a guest that loops forever then never returns.
 	CallTimeout time.Duration
 }
 
@@ -198,6 +200,7 @@ type Emulator struct {
 	stubs    map[uint64]string // svc addr -> import/JNI name
 	stubHits map[string]int
 	scCount  int // syscalls in current CallFunc (runaway guard)
+	schedOps int // same, for the ones the scheduler services (waits, sleeps, yields)
 	// callDepth counts CallFunc invocations in progress. It is above zero when a
 	// host callback (a Replace hook, a JNI handler, dlopen running a library's
 	// initializers) calls back into guest code while an outer call is suspended.
@@ -253,12 +256,11 @@ type Emulator struct {
 
 	// cooperative scheduler state (see scheduler.go)
 	fibers      []*fiber // pthread_create'd threads
-	curFiber    *fiber   // fiber currently in a slice (nil = main thread)
 	nextFiberID int
-	threadCap   int    // per-slice syscall budget for the running fiber (0 = main)
-	threadOps   int    // syscalls serviced in the current slice
-	yieldReason int    // why the current slice stopped (yield*)
-	yieldAddr   uint64 // futex uaddr the fiber parked on
+	slice       sliceState    // the slice in progress (zero on the main thread)
+	hostWaiters []*hostWaiter // threads waiting on a futex without being suspended
+	schedNow    time.Duration // virtual time that orders sleeps and timeouts
+	stuckWaits  int           // consecutive waits no thread could have ended
 }
 
 // hostFn is a native function implemented on the Go side (args in X0.., ret X0).
@@ -928,22 +930,29 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 		_ = b.Stop()
 		return
 	}
-	if num, _ := b.RegRead(emu.RegX8); e.handleSchedSyscall(b, num) {
-		return
-	}
-	e.scCount++
-	if limit := e.syscallLimit(); limit > 0 && e.scCount > limit {
-		e.stopNote = fmt.Sprintf("more than %d syscalls in one call (Config.MaxSyscalls)", limit)
-		e.logf("[guard] runaway syscalls — stopping emulation")
-		_ = b.Stop()
-		return
-	}
-	e.kctx.Dispatch()
-	if e.threadCap > 0 {
-		e.threadOps++
-		if e.threadOps > e.threadCap {
-			e.yieldReason = yieldPreempt
+	num, _ := b.RegRead(emu.RegX8)
+	sched := isSchedSyscall(num)
+	if !e.canSuspend() { // (a thread that can be suspended is preempted instead, below)
+		count := &e.scCount
+		if sched {
+			// Counted too: a loop that only waits or yields for something that
+			// never happens is as much a runaway as any other.
+			count = &e.schedOps
+		}
+		*count++
+		if limit := e.syscallLimit(); limit > 0 && *count > limit {
+			e.stopNote = fmt.Sprintf("more than %d syscalls in one call (Config.MaxSyscalls)", limit)
+			e.logf("[guard] runaway syscalls — stopping emulation")
 			_ = b.Stop()
+			return
+		}
+	}
+	if !sched || !e.handleSchedSyscall(b, num) {
+		e.kctx.Dispatch()
+	}
+	if e.canSuspend() && e.slice.yield == yieldNone {
+		if e.slice.ops++; e.slice.ops > fiberSliceCap {
+			e.suspend(b, yieldPreempt)
 		}
 	}
 }
@@ -1018,7 +1027,17 @@ func (e *Emulator) armWatchdog(ctx context.Context) (disarm func() error, err er
 			cause = fmt.Errorf("%w after %s", ErrCallTimeout, timeout)
 		}
 		e.interrupt.Store(&cause)
-		_ = be.Stop()
+		// Starting a run clears any earlier stop request, so one that arrives
+		// just before the run (or a nested one) begins is lost. Keep asking until
+		// the call is over.
+		for {
+			_ = be.Stop()
+			select {
+			case <-quit:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
 	}()
 	return func() error {
 		close(quit)
@@ -1049,11 +1068,11 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 		if err != nil {
 			return 0, fmt.Errorf("nested call @0x%x: save context: %w", addr, err)
 		}
-		savedSC := e.scCount
+		savedSC, savedSched := e.scCount, e.schedOps
 		defer func() {
 			_ = e.be.RestoreContext(saved)
 			_ = saved.Free()
-			e.scCount = savedSC
+			e.scCount, e.schedOps = savedSC, savedSched
 			// Starting the nested run cleared any stop request aimed at the outer
 			// one; if the watchdog fired meanwhile, ask again.
 			if e.interrupted() != nil {
@@ -1117,7 +1136,7 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 	if len(regArgs) > 8 {
 		regArgs = regArgs[:8]
 	}
-	e.scCount = 0
+	e.scCount, e.schedOps, e.stuckWaits = 0, 0, 0
 	e.stopNote = ""
 	x0, pc, err := e.runGuest(addr, regArgs)
 	if err != nil {
@@ -1345,7 +1364,7 @@ func (e *Emulator) Close() error {
 			f.ctx = nil
 		}
 	}
-	e.fibers, e.curFiber = nil, nil
+	e.fibers = nil
 	be := e.be
 	e.be = nil
 	return be.Close()
