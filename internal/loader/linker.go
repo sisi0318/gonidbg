@@ -16,10 +16,12 @@ import (
 // can bind them to 0 as the ABI requires.
 type Resolver func(name string, weak bool) (addr uint64, ok bool)
 
-// Apply maps the image's PT_LOAD segments into the backend at `base` and
-// performs all dynamic relocations. After this the module's code/data is live
-// in guest memory; init_array still needs to be executed by the caller.
-//
+// DropLinkData frees what only Apply needs: the file contents, the relocations
+// and the symbol table they index. For a large library that is a good part of
+// what a booted emulator would otherwise hold on to, once per instance. Exports
+// and AddrSyms, which lookups use, stay.
+func (img *Image) DropLinkData() { img.raw, img.Relocs, img.Syms, img.InitArray = nil, nil, nil, nil }
+
 // Apply maps the image's PT_LOAD segments into the backend at `base` and
 // performs all dynamic relocations. After this the module's code/data is live
 // in guest memory; init_array still needs to be executed by the caller.

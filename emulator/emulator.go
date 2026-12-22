@@ -750,6 +750,7 @@ func (e *Emulator) linkImage(img *loader.Image, path, name string, sysLib bool) 
 		}
 	}
 	_ = e.be.FlushCache()
+	img.DropLinkData()
 	m := &Module{Name: name, Base: base, Img: img, path: path, sysLib: sysLib, deps: deps}
 	e.modules = append(e.modules, m)
 	if e.cfg.Verbose {

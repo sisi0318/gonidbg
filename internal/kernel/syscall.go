@@ -770,10 +770,16 @@ func (c *Context) writeOverlay(f *openFile, off int64, d []byte, updatePos bool)
 	if off < 0 || end < off || end > maxOverlayFile {
 		return -EFBIG
 	}
-	if int64(len(cur)) < end {
-		nb := make([]byte, end)
-		copy(nb, cur)
-		cur = nb
+	if have := int64(len(cur)); have < end {
+		if int64(cap(cur)) < end {
+			// Grow in steps: reallocating to the exact size made a file written in
+			// small pieces cost quadratic time and garbage.
+			nb := make([]byte, have, min(max(end, 2*have), maxOverlayFile))
+			copy(nb, cur)
+			cur = nb
+		}
+		cur = cur[:end]
+		clear(cur[have:]) // ftruncate may have left old data beyond the end
 	}
 	copy(cur[off:end], d)
 	w[f.path] = cur

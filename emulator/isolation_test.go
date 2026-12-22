@@ -4,6 +4,8 @@ package emulator
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/sisi0318/gonidbg/dvm"
@@ -250,4 +252,37 @@ func TestRestoreRewindsPatchedCode(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Workers boot in parallel, but initFn never runs on two at once: it is a
+// closure of the caller's, which need not expect that. (Run with -race.)
+func TestNewPoolRunsInitFnSequentially(t *testing.T) {
+	cfg := Config{SOPath: "../examples/native/native.so", AssetRoot: "../assets", Engine: "interp"}
+	var seen []*Emulator
+	p, err := NewPool(8, cfg, func(e *Emulator) error { seen = append(seen, e); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if st := p.Stats(); len(seen) != 8 || st.Available != 8 {
+		t.Errorf("initFn ran %d times, %d workers available", len(seen), st.Available)
+	}
+
+	// If one fails, all of them are closed and the error names it.
+	seen = nil
+	_, err = NewPool(4, cfg, func(e *Emulator) error {
+		seen = append(seen, e)
+		if len(seen) == 3 {
+			return errors.New("no luck")
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "worker 2: no luck") {
+		t.Errorf("NewPool with a failing initFn: %v", err)
+	}
+	for i, e := range seen {
+		if !e.closed() {
+			t.Errorf("worker %d was left open", i)
+		}
+	}
 }

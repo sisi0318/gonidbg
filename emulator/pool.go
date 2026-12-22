@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -81,6 +82,10 @@ type PoolStats struct {
 
 // NewPool boots size workers, runs initFn (if non-nil) on each, captures a
 // post-init Snapshot per worker, and returns a concurrency-safe Pool.
+//
+// Workers boot in parallel, so the callbacks in cfg (JNI, FileResolver, ...) are
+// called concurrently, as they are later when the pool serves requests. initFn
+// runs on one worker at a time.
 func NewPool(size int, cfg Config, initFn func(*Emulator) error) (*Pool, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("emulator.NewPool: size must be > 0 (got %d)", size)
@@ -92,16 +97,36 @@ func NewPool(size int, cfg Config, initFn func(*Emulator) error) (*Pool, error) 
 		done:   make(chan struct{}),
 		size:   size,
 	}
-	workers := make([]*poolWorker, 0, size)
-	for i := 0; i < size; i++ {
-		w, err := p.bootWorker()
+	emus, errs := make([]*Emulator, size), make([]error, size)
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
+	for i := range emus {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			emus[i], errs[i] = New(cfg)
+		}()
+	}
+	wg.Wait()
+
+	workers := make([]*poolWorker, size)
+	for i, e := range emus {
+		err := errs[i]
+		if err == nil {
+			workers[i], err = p.initWorker(e) // closes e if it fails
+			emus[i] = nil
+		}
 		if err != nil {
-			for _, prev := range workers {
-				prev.close()
+			for j := range emus {
+				workers[j].close()
+				if emus[j] != nil {
+					_ = emus[j].Close()
+				}
 			}
 			return nil, fmt.Errorf("emulator.NewPool: worker %d: %w", i, err)
 		}
-		workers = append(workers, w)
 	}
 	for _, w := range workers {
 		p.ch <- w
@@ -114,6 +139,11 @@ func (p *Pool) bootWorker() (*poolWorker, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.initWorker(e)
+}
+
+// initWorker turns a booted emulator into a worker, or closes it.
+func (p *Pool) initWorker(e *Emulator) (*poolWorker, error) {
 	if p.initFn != nil {
 		if err := p.initFn(e); err != nil {
 			_ = e.Close()
