@@ -171,10 +171,13 @@ type Context struct {
 	// stream seeded with it instead of host entropy.
 	RandSeed int64
 
-	slept    time.Duration // sleeps added to a pinned clock (AdvanceClock)
-	brkCur   uint64        // current program break (0 = uninitialized)
-	Exited   bool          // guest called exit/exit_group
-	ExitCode int
+	slept  time.Duration // sleeps added to a pinned clock (AdvanceClock)
+	brkCur uint64        // current program break (0 = uninitialized)
+	Exited bool          // guest called exit/exit_group
+	// CodeTouched is set once the guest makes memory writable or executable with
+	// mprotect: it may have rewritten code that is mapped read-only otherwise.
+	CodeTouched bool
+	ExitCode    int
 
 	files      map[int32]*openFile
 	nextFd     int32
@@ -1937,6 +1940,9 @@ func (c *Context) unmapRange(addr, size uint64) {
 }
 
 func sysMprotect(c *Context, a [6]uint64) int64 {
+	if a[2]&(emu.ProtWrite|emu.ProtExec) != 0 {
+		c.CodeTouched = true
+	}
 	if c.Mem != nil {
 		_ = c.Mem.Protect(a[0], a[1], int(a[2]))
 	}

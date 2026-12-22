@@ -3,6 +3,8 @@ package emulator
 import (
 	"context"
 	"fmt"
+	"io"
+	"maps"
 	"sync"
 	"sync/atomic"
 )
@@ -13,7 +15,8 @@ import (
 // Each worker is booted once with Config, optionally customized by initFn (e.g.
 // ReplaceSymbol, SetProperty, RunThreads, warm-up call), and snapshotted.
 // Every Pool.Do (or Pool.Acquire) rewinds the leased worker via Restore before
-// handing it out so requests never observe cross-call state drift. If Restore
+// handing it out so requests never observe cross-call state drift, and drops
+// the hooks and log sinks the previous lease installed on it. If Restore
 // fails or a caller marks a Lease as broken, the pool transparently reboots a
 // fresh worker in its place.
 type Pool struct {
@@ -35,8 +38,35 @@ type Pool struct {
 type poolWorker struct {
 	emu    *Emulator
 	snap   *Snapshot
-	dirty  bool // false right after initial Snapshot; true after first use
+	obs    observers // as initFn left them
+	dirty  bool      // false right after initial Snapshot; true after first use
 	broken bool
+}
+
+// observers is the host side that watches a guest: what Restore leaves alone,
+// but must not outlive the lease that installed it. It typically refers to the
+// request being served.
+type observers struct {
+	hooks    map[*installedHook]struct{}
+	logcat   func(prio int, tag, msg string)
+	strace   io.Writer
+	jniTrace io.Writer
+}
+
+func (e *Emulator) observers() observers {
+	return observers{maps.Clone(e.hooks), e.cfg.Logcat, e.cfg.Strace, e.cfg.JNITrace}
+}
+
+// resetObservers removes every hook that is not in o and puts back its sinks.
+func (e *Emulator) resetObservers(o observers) {
+	for h := range e.hooks {
+		if _, keep := o.hooks[h]; !keep {
+			e.removeHook(h)
+		}
+	}
+	e.SetLogcat(o.logcat)
+	e.SetStrace(o.strace)
+	e.SetJNITrace(o.jniTrace)
 }
 
 // PoolStats reports lifetime and point-in-time metrics for a Pool.
@@ -95,7 +125,7 @@ func (p *Pool) bootWorker() (*poolWorker, error) {
 		_ = e.Close()
 		return nil, err
 	}
-	return &poolWorker{emu: e, snap: snap}, nil
+	return &poolWorker{emu: e, snap: snap, obs: e.observers()}, nil
 }
 
 func (w *poolWorker) close() {
@@ -187,6 +217,7 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 			}
 			w = nw
 		} else {
+			w.emu.resetObservers(w.obs)
 			p.restores.Add(1)
 		}
 	}

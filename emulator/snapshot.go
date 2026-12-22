@@ -1,6 +1,7 @@
 package emulator
 
 import (
+	"bytes"
 	"debug/elf"
 	"fmt"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"github.com/sisi0318/gonidbg/internal/emu"
 	"github.com/sisi0318/gonidbg/internal/kernel"
 	"github.com/sisi0318/gonidbg/internal/memory"
+	"github.com/sisi0318/gonidbg/internal/vfs"
 )
 
 // Snapshot is a full, restorable image of one emulator's mutable guest+host
@@ -28,6 +30,7 @@ type Snapshot struct {
 	cpu          emu.CPUContext  // full register file (GP + SIMD + SP/PC/PSTATE/TPIDR)
 	memSnap      emu.MemSnapshot // fast page-level snapshot (non-nil on interp)
 	writable     []memWrite      // fallback region bytes (Unicorn / dynarmic)
+	code         []memWrite      // fallback bytes of read-only module and executable memory
 	regions      []memRange      // fallback region protections
 	layout       []memory.Region // mmap-arena allocator table
 	mmapTop      uint64          // mmap-arena cursor
@@ -38,16 +41,20 @@ type Snapshot struct {
 	natives      map[string]uint64
 	props        map[string]string
 	dlStrCache   map[string]uint64
+	files        vfs.Files       // AddFile
+	classFilter  map[string]bool // SetFoundClassFilter; replaced as a whole, never modified
+	fibers       []*fiber        // guest threads that had not been joined yet
 	nextFiberID  int
 	schedNow     time.Duration
 	link         linkSnapshot
 }
 
-// linkSnapshot is the module table plus the symbol, stub and host-function
-// maps. Guest memory is rewound by Restore, so these have to be rewound with
+// linkSnapshot is the module table plus the symbol, stub, host-function and
+// function-replacement maps. Guest memory is rewound by Restore, so these have to be rewound with
 // it: a library loaded after the snapshot (a guest dlopen, typically) would
 // otherwise stay listed with its symbols pointing at pages that no longer
-// exist, and the next call into it would fault.
+// exist, and the next call into it would fault. Likewise for Replace: the
+// trampoline at the function's entry comes and goes with guest memory.
 type linkSnapshot struct {
 	gen                uint64
 	modules            []*Module
@@ -59,6 +66,8 @@ type linkSnapshot struct {
 	hostByName         map[string]hostFn
 	hostStubs          map[string]uint64
 	hostImpl           map[uint64]hostFn
+	replaced           map[uint64]hostFn
+	origBytes          map[uint64][]byte
 }
 
 func (e *Emulator) snapshotLink() linkSnapshot {
@@ -74,6 +83,8 @@ func (e *Emulator) snapshotLink() linkSnapshot {
 		hostByName: maps.Clone(e.hostByName),
 		hostStubs:  maps.Clone(e.hostStubs),
 		hostImpl:   maps.Clone(e.hostImpl),
+		replaced:   maps.Clone(e.replaced),
+		origBytes:  maps.Clone(e.origBytes),
 	}
 	for i, m := range e.modules {
 		ls.inited[i] = m.inited
@@ -98,6 +109,8 @@ func (e *Emulator) restoreLink(ls *linkSnapshot) {
 	e.hostByName = maps.Clone(ls.hostByName)
 	e.hostStubs = maps.Clone(ls.hostStubs)
 	e.hostImpl = maps.Clone(ls.hostImpl)
+	e.replaced = maps.Clone(ls.replaced)
+	e.origBytes = maps.Clone(ls.origBytes)
 	clear(e.loading)
 	e.linkGen = ls.gen
 }
@@ -168,10 +181,14 @@ func segProt(f elf.ProgFlag) int {
 
 // Snapshot captures the current guest+host state. Take it once right after
 // New() (and any Replace/SetProperty/warm-up setup), then Restore before each
-// reused call. Call Free when discarding the snapshot.
+// reused call. Guest threads that have not finished are part of it. Call Free
+// when discarding the snapshot.
 func (e *Emulator) Snapshot() (*Snapshot, error) {
 	if e.closed() {
 		return nil, errClosed
+	}
+	if slices.ContainsFunc(e.fibers, func(f *fiber) bool { return f.state == fsRunning }) {
+		return nil, fmt.Errorf("snapshot: called from inside a guest thread")
 	}
 	// Materialize JNI tables before capturing the arena cursor so later JNI use
 	// never collides with rewound scratch allocations.
@@ -187,6 +204,7 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 		memSnap  emu.MemSnapshot
 		regions  []memRange
 		writable []memWrite
+		code     []memWrite
 	)
 	if ms, ok := e.be.(emu.MemSnapshotter); ok {
 		memSnap, err = ms.SnapshotMem()
@@ -197,18 +215,24 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 	} else {
 		regions = e.guestRanges()
 		for _, r := range regions {
-			if r.prot&emu.ProtWrite == 0 {
-				continue
+			isWritable := r.prot&emu.ProtWrite != 0
+			if !isWritable && r.prot&emu.ProtExec == 0 && e.ModuleAt(r.addr) == nil {
+				continue // a reservation (PROT_NONE), possibly huge
 			}
 			data, err := e.be.MemRead(r.addr, r.size)
 			if err != nil {
 				continue
 			}
-			buf := make([]byte, len(data))
-			copy(buf, data)
-			writable = append(writable, memWrite{addr: r.addr, prot: r.prot, data: buf})
+			w := memWrite{addr: r.addr, prot: r.prot, data: data}
+			if isWritable {
+				writable = append(writable, w)
+			} else {
+				code = append(code, w)
+			}
 		}
 	}
+
+	e.patchable = true
 
 	regs := e.mem.Regions()
 	layout := make([]memory.Region, len(regs))
@@ -239,6 +263,7 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 		cpu:          cpu,
 		memSnap:      memSnap,
 		writable:     writable,
+		code:         code,
 		regions:      regions,
 		layout:       layout,
 		mmapTop:      e.mem.MmapTop(),
@@ -249,13 +274,20 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 		natives:      natives,
 		props:        props,
 		dlStrCache:   dlStrCache,
+		files:        e.fs.Files(),
+		classFilter:  e.classFilter,
+		fibers:       copyFibers(e.fibers),
 		nextFiberID:  e.nextFiberID,
 		schedNow:     e.schedNow,
 		link:         e.snapshotLink(),
 	}, nil
 }
 
-// Restore rewinds the emulator to snap.
+// Restore rewinds the emulator to snap: guest memory, registers and threads,
+// the kernel and JNI state, loaded modules, and what was set up through
+// Replace, AddFile, SetProperty and SetFoundClassFilter. It leaves alone what
+// only observes the guest: inline hooks, traces, and the Logcat, Strace and
+// JNITrace sinks. (A Pool resets those too, between leases.)
 func (e *Emulator) Restore(snap *Snapshot) error {
 	if snap == nil {
 		return fmt.Errorf("restore: nil snapshot")
@@ -264,14 +296,9 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 		return errClosed
 	}
 
-	// Free any suspended C contexts from fibers spawned since the snapshot
-	// before dropping the fiber list (prevents C context leaks on Unicorn/dynarmic).
-	for _, f := range e.fibers {
-		if f.ctx != nil {
-			_ = f.ctx.Free()
-			f.ctx = nil
-		}
-	}
+	// The contexts of suspended threads are C allocations on Unicorn/dynarmic.
+	releaseFibers(e.fibers)
+	e.fibers = nil
 
 	if snap.memSnap != nil {
 		ms, ok := e.be.(emu.MemSnapshotter)
@@ -319,7 +346,23 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 				}
 			}
 		}
-		// 6) Re-apply original page protections.
+		// 6) Undo patches to code. Nothing can have modified it in most runs, so
+		//    this is skipped until something might have.
+		if e.codeTouched || e.kctx.CodeTouched {
+			changed := false
+			for _, w := range snap.code {
+				if cur, err := e.be.MemRead(w.addr, uint64(len(w.data))); err != nil || !bytes.Equal(cur, w.data) {
+					if err := e.be.MemWrite(w.addr, w.data); err != nil {
+						return fmt.Errorf("restore: write 0x%x: %w", w.addr, err)
+					}
+					changed = true
+				}
+			}
+			if changed {
+				_ = e.be.FlushCache()
+			}
+		}
+		// 7) Re-apply original page protections.
 		for _, r := range snap.regions {
 			_ = e.be.MemProtect(r.addr, r.size, r.prot)
 		}
@@ -353,7 +396,9 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 		e.dlStrCache[k] = v
 	}
 	e.dlErr = ""
-	e.fibers = nil
+	e.fs.SetFiles(snap.files)
+	e.classFilter = snap.classFilter
+	e.fibers = copyFibers(snap.fibers)
 	e.nextFiberID = snap.nextFiberID
 	e.slice, e.hostWaiters, e.schedNow = sliceState{}, nil, snap.schedNow
 	e.scCount, e.schedOps, e.stuckWaits = 0, 0, 0
@@ -376,4 +421,6 @@ func (s *Snapshot) Free() {
 		s.memSnap.Free()
 		s.memSnap = nil
 	}
+	releaseFibers(s.fibers)
+	s.fibers = nil
 }

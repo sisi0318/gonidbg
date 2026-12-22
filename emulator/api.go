@@ -2,6 +2,7 @@ package emulator
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"fmt"
 
@@ -52,14 +53,34 @@ func (e *Emulator) WriteScratch(data []byte) uint64 {
 }
 
 // WriteBytes writes raw bytes to guest memory at addr.
-func (e *Emulator) WriteBytes(addr uint64, data []byte) error { return e.be.MemWrite(addr, data) }
+func (e *Emulator) WriteBytes(addr uint64, data []byte) error {
+	if e.patchable && !e.codeTouched && e.readOnlyAt(addr) {
+		e.codeTouched = true
+	}
+	return e.be.MemWrite(addr, data)
+}
+
+// readOnlyAt reports whether addr is in a module segment mapped without write
+// permission.
+func (e *Emulator) readOnlyAt(addr uint64) bool {
+	m := e.ModuleAt(addr)
+	if m == nil {
+		return false
+	}
+	for _, s := range m.Img.Segments {
+		if rel := addr - m.Base; rel >= pageDown(s.Vaddr) && rel < pageUp(s.Vaddr+s.MemSz) {
+			return s.Flags&elf.PF_W == 0
+		}
+	}
+	return false
+}
 
 // ReadBytes reads n bytes from guest memory at addr.
 func (e *Emulator) ReadBytes(addr, n uint64) ([]byte, error) { return e.be.MemRead(addr, n) }
 
 // WriteCString writes s followed by a NUL terminator at addr.
 func (e *Emulator) WriteCString(addr uint64, s string) error {
-	return e.be.MemWrite(addr, append([]byte(s), 0))
+	return e.WriteBytes(addr, append([]byte(s), 0))
 }
 
 // WriteCStringAlloc allocates a region, writes s+NUL, and returns its address.
@@ -100,22 +121,26 @@ func (e *Emulator) ReadU64(addr uint64) (uint64, error) {
 
 // WriteU8 / WriteU16 / WriteU32 / WriteU64 write little-endian integers to guest memory.
 func (e *Emulator) WriteU8(addr uint64, v uint8) error {
-	return e.be.MemWrite(addr, []byte{v})
+	return e.WriteBytes(addr, []byte{v})
 }
 
 func (e *Emulator) WriteU16(addr uint64, v uint16) error {
 	var b [2]byte
 	binary.LittleEndian.PutUint16(b[:], v)
-	return e.be.MemWrite(addr, b[:])
+	return e.WriteBytes(addr, b[:])
 }
 
 func (e *Emulator) WriteU32(addr uint64, v uint32) error {
 	var b [4]byte
 	binary.LittleEndian.PutUint32(b[:], v)
-	return e.be.MemWrite(addr, b[:])
+	return e.WriteBytes(addr, b[:])
 }
 
-func (e *Emulator) WriteU64(addr uint64, v uint64) error { return putU64(e.be, addr, v) }
+func (e *Emulator) WriteU64(addr uint64, v uint64) error {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	return e.WriteBytes(addr, b[:])
+}
 
 // ReadCStr reads a NUL-terminated string from guest memory.
 func (e *Emulator) ReadCStr(addr uint64) (string, error) {
@@ -272,6 +297,7 @@ type ReplaceFunc func(h *Hook) uint64
 // so Unreplace can restore the native implementation). Works across all three
 // CPU backends (interp, unicorn, dynarmic).
 func (e *Emulator) Replace(addr uint64, fn ReplaceFunc) {
+	e.linkTouched()
 	if _, already := e.origBytes[addr]; !already {
 		if old, err := e.be.MemRead(addr, 8); err == nil && len(old) == 8 {
 			cp := make([]byte, 8)
@@ -283,7 +309,7 @@ func (e *Emulator) Replace(addr uint64, fn ReplaceFunc) {
 		ret := fn(&Hook{em})
 		_ = b.RegWrite(emu.RegX0, ret)
 	}
-	_ = e.be.MemWrite(addr, []byte{0x01, 0x00, 0x00, 0xd4, 0xc0, 0x03, 0x5f, 0xd6})
+	_ = e.WriteBytes(addr, []byte{0x01, 0x00, 0x00, 0xd4, 0xc0, 0x03, 0x5f, 0xd6})
 	_ = e.be.FlushCache()
 }
 
@@ -303,9 +329,10 @@ func (e *Emulator) Unreplace(addr uint64) bool {
 	if _, ok := e.replaced[addr]; !ok {
 		return false
 	}
+	e.linkTouched()
 	delete(e.replaced, addr)
 	if orig, ok := e.origBytes[addr]; ok {
-		_ = e.be.MemWrite(addr, orig)
+		_ = e.WriteBytes(addr, orig)
 		delete(e.origBytes, addr)
 		_ = e.be.FlushCache()
 	}
@@ -326,6 +353,28 @@ func (e *Emulator) UnreplaceSymbol(name string) error {
 
 // ---- inline hooks ----------------------------------------------------------
 
+// installedHook is an entry of Emulator.hooks.
+type installedHook struct{ h emu.HookHandle }
+
+// trackHook records h as installed and returns the function that removes it,
+// which may be called more than once.
+func (e *Emulator) trackHook(h emu.HookHandle) (remove func()) {
+	if e.hooks == nil {
+		e.hooks = map[*installedHook]struct{}{}
+	}
+	ih := &installedHook{h}
+	e.hooks[ih] = struct{}{}
+	return func() { e.removeHook(ih) }
+}
+
+func (e *Emulator) removeHook(ih *installedHook) {
+	if _, ok := e.hooks[ih]; !ok || e.closed() {
+		return
+	}
+	delete(e.hooks, ih)
+	_ = ih.h.Remove()
+}
+
 // HookAddr installs an inline hook that fires every time guest PC reaches addr
 // (mid-function, not just at the entry like Replace). Supported on interp and
 // unicorn backends.
@@ -339,7 +388,7 @@ func (e *Emulator) HookAddr(addr uint64, fn func(h *Hook)) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	return func() { _ = h.Remove() }, nil
+	return e.trackHook(h), nil
 }
 
 // HookSymbol is HookAddr by exported symbol name.
@@ -363,7 +412,7 @@ func (e *Emulator) HookRange(start, end uint64, fn func(h *Hook, addr uint64)) (
 	if err != nil {
 		return nil, err
 	}
-	return func() { _ = h.Remove() }, nil
+	return e.trackHook(h), nil
 }
 
 // HookMemRead fires on every valid memory READ in [start,end].
@@ -377,7 +426,7 @@ func (e *Emulator) HookMemRead(start, end uint64, fn func(h *Hook, addr uint64, 
 	if err != nil {
 		return nil, err
 	}
-	return func() { _ = h.Remove() }, nil
+	return e.trackHook(h), nil
 }
 
 // HookMemWrite fires on every valid memory WRITE in [start,end].
@@ -391,7 +440,7 @@ func (e *Emulator) HookMemWrite(start, end uint64, fn func(h *Hook, addr uint64,
 	if err != nil {
 		return nil, err
 	}
-	return func() { _ = h.Remove() }, nil
+	return e.trackHook(h), nil
 }
 
 // ---- tracing ---------------------------------------------------------------
@@ -412,5 +461,5 @@ func (e *Emulator) Trace(start, end uint64) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	return func() { _ = h.Remove() }, nil
+	return e.trackHook(h), nil
 }

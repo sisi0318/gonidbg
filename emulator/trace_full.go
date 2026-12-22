@@ -87,8 +87,9 @@ func (e *Emulator) TraceInsns(w io.Writer, start, end, base uint64) (func(), err
 	if err != nil {
 		return nil, err
 	}
+	remove := e.trackHook(h)
 	return func() {
-		_ = h.Remove()
+		remove()
 		_ = t.w.Flush()
 	}, nil
 }
@@ -126,8 +127,9 @@ func (e *Emulator) TraceWith(w io.Writer, cfg TraceConfig) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	remove := e.trackHook(h)
 	return func() {
-		_ = h.Remove()
+		remove()
 		_ = t.w.Flush()
 	}, nil
 }

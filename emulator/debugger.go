@@ -64,7 +64,7 @@ func (e *Emulator) NewDebugger() (*Debugger, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.remove = func() { _ = h.Remove() }
+	d.remove = e.trackHook(h)
 	return d, nil
 }
 
@@ -466,7 +466,7 @@ func (d *Debugger) writeMem(f []string) {
 		fmt.Fprintf(d.Out, "bad hex bytes: %v\n", err)
 		return
 	}
-	if err := d.e.be.MemWrite(addr, data); err != nil {
+	if err := d.e.WriteBytes(addr, data); err != nil {
 		fmt.Fprintf(d.Out, "write error: %v\n", err)
 		return
 	}

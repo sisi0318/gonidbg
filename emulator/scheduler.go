@@ -97,13 +97,13 @@ const (
 type fiber struct {
 	id       int
 	tid      int
-	routine  uint64         // start_routine
-	arg      uint64         // its argument
-	sp       uint64         // dedicated stack top
-	stack    uint64         // base of the stack mapping (0 once released)
-	tls      uint64         // dedicated bionic TLS block (0 once released)
-	started  bool           // false until first run
-	ctx      emu.CPUContext // saved full CPU context while suspended
+	routine  uint64    // start_routine
+	arg      uint64    // its argument
+	sp       uint64    // dedicated stack top
+	stack    uint64    // base of the stack mapping (0 once released)
+	tls      uint64    // dedicated bionic TLS block (0 once released)
+	started  bool      // false until first run
+	ctx      *savedCPU // saved full CPU context while suspended
 	state    fiberState
 	waitAddr uint64        // fsWaiting: futex uaddr
 	timed    bool          // fsWaiting: the wait has a deadline
@@ -111,6 +111,59 @@ type fiber struct {
 	joining  *fiber        // fsJoining
 	slices   int           // slices used in the current RunThreads call
 	ret      uint64        // result for pthread_join, once state == fsDone
+}
+
+// savedCPU is a CPU context shared by a suspended fiber and the snapshots that
+// captured it.
+type savedCPU struct {
+	emu.CPUContext
+	refs int
+}
+
+func (c *savedCPU) retain() *savedCPU {
+	if c != nil {
+		c.refs++
+	}
+	return c
+}
+
+func (c *savedCPU) release() {
+	if c == nil {
+		return
+	}
+	if c.refs--; c.refs == 0 {
+		_ = c.Free()
+	}
+}
+
+// copyFibers returns an independent copy of a thread table; the CPU contexts,
+// which nothing modifies, are shared.
+func copyFibers(in []*fiber) []*fiber {
+	if len(in) == 0 {
+		return nil
+	}
+	copies := make(map[*fiber]*fiber, len(in))
+	out := make([]*fiber, len(in))
+	for i, f := range in {
+		c := *f
+		c.ctx.retain()
+		out[i], copies[f] = &c, &c
+	}
+	for _, f := range out {
+		if f.joining != nil {
+			if c := copies[f.joining]; c != nil {
+				f.joining = c
+			}
+		}
+	}
+	return out
+}
+
+func releaseFibers(fs []*fiber) {
+	for _, f := range fs {
+		f.ctx.release()
+		f.ctx = nil
+	}
 }
 
 // ready reports whether f can run at virtual time now.
@@ -341,10 +394,8 @@ func fiberHandle(id int) uint64 { return 0x7300<<32 | uint64(uint32(id)) }
 // address space for good.
 func (e *Emulator) finishFiber(f *fiber) {
 	f.state = fsDone
-	if f.ctx != nil {
-		_ = f.ctx.Free()
-		f.ctx = nil
-	}
+	f.ctx.release()
+	f.ctx = nil
 	if f.stack != 0 {
 		e.Free(f.stack)
 		f.stack = 0
@@ -383,8 +434,8 @@ func (e *Emulator) loadFiber(f *fiber) (pc uint64, err error) {
 		f.started = true
 		return f.routine, nil
 	}
-	err = e.be.RestoreContext(f.ctx)
-	_ = f.ctx.Free()
+	err = e.be.RestoreContext(f.ctx.CPUContext)
+	f.ctx.release()
 	f.ctx = nil
 	if err != nil {
 		return 0, err
@@ -452,9 +503,11 @@ func (e *Emulator) runFiberSlice(f *fiber) error {
 	if e.slice.yield == yieldJoin {
 		_ = e.be.RegWrite(emu.RegPC, e.slice.retry)
 	}
-	if f.ctx, err = e.be.SaveContext(); err != nil {
+	ctx, err := e.be.SaveContext()
+	if err != nil {
 		return lost("cannot suspend", err)
 	}
+	f.ctx = &savedCPU{ctx, 1}
 	if !expired {
 		// Running out of instructions is not counted: a long computation has to
 		// be allowed to finish, however many slices it takes.

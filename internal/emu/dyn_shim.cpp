@@ -17,6 +17,7 @@
 #include <cstring>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace Dynarmic;
@@ -98,6 +99,11 @@ struct Mem {
 	uint64_t active_snap_id = 0;
 	std::vector<uint8_t> dirty_mark;
 	std::vector<uint32_t> dirty_pgs;
+	// Read-only pages whose contents may have changed since the first snapshot
+	// all the same: written by the host (Replace patches code), or made writable
+	// by the guest for a while. Never cleared, because an older snapshot may be
+	// restored later; only a handful of pages ever get here.
+	std::unordered_set<uint64_t> ro_touched;
 
 	Mem() : ptbl(PT_PAGES, nullptr), pstate(PT_PAGES, 0), dirty_mark(PT_PAGES, 0) {}
 
@@ -112,6 +118,9 @@ struct Mem {
 	}
 
 	void set_state(uint64_t pg, uint8_t st) {
+		if (active_snap_id != 0 && (st & FLAG_MAPPED) && !(st & PROT_WRITE) && (get_state(pg) & PROT_WRITE)) {
+			ro_touched.insert(pg);
+		}
 		if (pg < PT_PAGES) {
 			if (pstate[pg] != st) {
 				pstate[pg] = st;
@@ -222,6 +231,7 @@ struct Mem {
 			}
 			pg = materialize(pgIdx);
 			if (!pg) return false;
+			if (active_snap_id != 0 && !(get_state(pgIdx) & PROT_WRITE)) ro_touched.insert(pgIdx);
 			std::memcpy(pg + off, s + i, chunk);
 			i += chunk;
 		}
@@ -747,9 +757,9 @@ int dyn_mem_restore(dyn_engine *h, const dyn_memsnap *s) {
 		}
 	}
 
-	// 2) Restore materialized snapshot pages. Read-only pages whose protection
-	//    never changed during the call could not be written by JIT fastmem or
-	//    callbacks, so skip comparing/copying them entirely!
+	// 2) Restore materialized snapshot pages. Read-only pages that nobody wrote
+	//    (see ro_touched) are skipped without comparing them.
+	const bool anyTouched = !e->mem.ro_touched.empty();
 	for (const auto &sp : snap->pages) {
 		uint8_t curSt = e->mem.get_state(sp.pg);
 		uint8_t *curBuf = e->mem.find_page(sp.pg);
@@ -760,8 +770,8 @@ int dyn_mem_restore(dyn_engine *h, const dyn_memsnap *s) {
 			if (sp.st & PROT_EXEC) codeModified = true;
 			continue;
 		}
-		bool wasNeverWritable = ((sp.st & PROT_WRITE) == 0) && (curSt == sp.st);
-		if (wasNeverWritable) continue;
+		bool readOnly = ((sp.st & PROT_WRITE) == 0) && (curSt == sp.st);
+		if (readOnly && !(anyTouched && e->mem.ro_touched.count(sp.pg))) continue;
 
 		if (std::memcmp(curBuf, sp.data, PAGE) != 0) {
 			std::memcpy(curBuf, sp.data, PAGE);

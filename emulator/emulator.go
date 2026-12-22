@@ -213,6 +213,13 @@ type Emulator struct {
 	// interrupt holds why the watchdog stopped the top-level call in progress
 	// (context cancelled, CallTimeout elapsed); nil while nothing fired.
 	interrupt atomic.Pointer[error]
+	// hooks lists the inline hooks that are installed, so that a Pool can remove
+	// the ones a lease left behind.
+	hooks map[*installedHook]struct{}
+	// patchable is set by the first Snapshot; from then on a host write to
+	// read-only module memory sets codeTouched, which tells Restore that it has
+	// to compare that memory too (engines without emu.MemSnapshotter only).
+	patchable, codeTouched bool
 	// leaseCtx bounds every call on a Pool worker to the context it was
 	// acquired with. nil outside a lease.
 	leaseCtx context.Context
@@ -1358,12 +1365,7 @@ func (e *Emulator) Close() error {
 	if e.be == nil {
 		return nil
 	}
-	for _, f := range e.fibers {
-		if f.ctx != nil {
-			_ = f.ctx.Free()
-			f.ctx = nil
-		}
-	}
+	releaseFibers(e.fibers)
 	e.fibers = nil
 	be := e.be
 	e.be = nil

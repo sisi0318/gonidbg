@@ -51,8 +51,21 @@ func (o *Object) Field(sig string) (v any, ok bool) {
 	return
 }
 
-func clonePayload(v any) any {
+// cloner deep-copies objects. Handles, arrays and fields may refer to the same
+// Object; every reference to one original becomes a reference to one copy, so
+// that object identity (IsSameObject) survives.
+type cloner map[*Object]*Object
+
+func (c cloner) payload(v any) any {
 	switch s := v.(type) {
+	case *Object:
+		return c.object(s)
+	case []*Object:
+		out := make([]*Object, len(s))
+		for i, o := range s {
+			out[i] = c.object(o)
+		}
+		return out
 	case []byte:
 		return append([]byte(nil), s...)
 	case []bool:
@@ -76,15 +89,31 @@ func clonePayload(v any) any {
 	}
 }
 
-func (o *Object) clone() *Object {
-	c := &Object{Class: o.Class, Value: clonePayload(o.Value)}
+func (c cloner) object(o *Object) *Object {
+	if o == nil {
+		return nil
+	}
+	if cp, ok := c[o]; ok {
+		return cp
+	}
+	cp := &Object{Class: o.Class}
+	c[o] = cp // before descending: objects can refer to each other in a cycle
+	cp.Value = c.payload(o.Value)
 	if o.fields != nil {
-		c.fields = make(map[string]any, len(o.fields))
+		cp.fields = make(map[string]any, len(o.fields))
 		for k, v := range o.fields {
-			c.fields[k] = clonePayload(v)
+			cp.fields[k] = c.payload(v)
 		}
 	}
-	return c
+	return cp
+}
+
+func (c cloner) table(in map[Ref]*Object) map[Ref]*Object {
+	out := make(map[Ref]*Object, len(in))
+	for r, o := range in {
+		out[r] = c.object(o)
+	}
+	return out
 }
 
 // Class is a resolved Java class plus its registered methods, fields, and hierarchy.
@@ -247,11 +276,7 @@ type VMState struct {
 func (vm *VM) Snapshot() VMState {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
-	objs := make(map[Ref]*Object, len(vm.objs))
-	for k, v := range vm.objs {
-		objs[k] = v.clone()
-	}
-	return VMState{nextRef: vm.nextRef, objs: objs}
+	return VMState{nextRef: vm.nextRef, objs: make(cloner, len(vm.objs)).table(vm.objs)}
 }
 
 // Restore rewinds the handle table to a prior Snapshot.
@@ -259,10 +284,7 @@ func (vm *VM) Restore(st VMState) {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 	vm.nextRef = st.nextRef
-	vm.objs = make(map[Ref]*Object, len(st.objs))
-	for k, v := range st.objs {
-		vm.objs[k] = v.clone()
-	}
+	vm.objs = make(cloner, len(st.objs)).table(st.objs)
 }
 
 // Deref resolves a handle back to its object (nil for 0/unknown).

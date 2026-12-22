@@ -7,6 +7,7 @@ package vfs
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,6 +27,7 @@ type VFS struct {
 	assetRoot string                            // host dir holding android/sdk23/...
 	synth     map[string]func() ([]byte, error) // guest path -> generator
 	custom    map[string][]byte                 // host-injected static files (AddFile)
+	shared    bool                              // custom is also held by a Files value; copy before writing
 	pid       int
 	procName  string // emulated process name (/proc/self/cmdline, status)
 	// fallback is consulted before built-in mappings. (content, true, err)
@@ -42,6 +44,9 @@ func (v *VFS) SetFallback(fn func(guest string) ([]byte, bool, error)) { v.fallb
 // remove an injected file.
 func (v *VFS) PutFile(guest string, data []byte) {
 	guest = path.Clean(guest)
+	if v.shared {
+		v.custom, v.shared = maps.Clone(v.custom), false
+	}
 	if data == nil {
 		delete(v.custom, guest)
 		return
@@ -50,6 +55,19 @@ func (v *VFS) PutFile(guest string, data []byte) {
 	copy(cp, data)
 	v.custom[guest] = cp
 }
+
+// Files is the set of injected files at one point in time.
+type Files struct{ m map[string][]byte }
+
+// Files captures the injected files; SetFiles puts them back. Both are O(1):
+// the set is copied when it is next modified.
+func (v *VFS) Files() Files {
+	v.shared = true
+	return Files{v.custom}
+}
+
+// SetFiles rewinds the injected files to f.
+func (v *VFS) SetFiles(f Files) { v.custom, v.shared = f.m, true }
 
 // New roots the VFS at the extracted asset directory (the parent of
 // "android/sdk23"). sdk level 23, ARM64 => lib64. procName is the emulated
