@@ -60,7 +60,7 @@ type Snapshot struct {
 type linkSnapshot struct {
 	gen                uint64
 	modules            []*Module
-	inited             []bool
+	init               []initState // of each module
 	main               *Module
 	nextBase, nextStub uint64
 	syms               map[string]uint64
@@ -76,7 +76,7 @@ func (e *Emulator) snapshotLink() linkSnapshot {
 	ls := linkSnapshot{
 		gen:        e.linkGen,
 		modules:    slices.Clone(e.modules),
-		inited:     make([]bool, len(e.modules)),
+		init:       make([]initState, len(e.modules)),
 		main:       e.main,
 		nextBase:   e.nextBase,
 		nextStub:   e.nextStub,
@@ -89,7 +89,7 @@ func (e *Emulator) snapshotLink() linkSnapshot {
 		origBytes:  maps.Clone(e.origBytes),
 	}
 	for i, m := range e.modules {
-		ls.inited[i] = m.inited
+		ls.init[i] = m.init
 	}
 	return ls
 }
@@ -102,7 +102,7 @@ func (e *Emulator) restoreLink(ls *linkSnapshot) {
 	}
 	e.modules = slices.Clone(ls.modules)
 	for i, m := range e.modules {
-		m.inited = ls.inited[i]
+		m.init = ls.init[i]
 	}
 	e.main = ls.main
 	e.nextBase, e.nextStub = ls.nextBase, ls.nextStub

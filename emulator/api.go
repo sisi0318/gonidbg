@@ -400,13 +400,22 @@ func (e *Emulator) HookSymbol(name string, fn func(h *Hook)) (func(), error) {
 	return e.HookAddr(addr, fn)
 }
 
+// lastOf turns the end of a range [start, end) into the inclusive bound the
+// engines use. start > end is their notation for "everywhere" and stays as is.
+func lastOf(start, end uint64) uint64 {
+	if end > start {
+		return end - 1
+	}
+	return end
+}
+
 // HookRange installs a per-instruction hook over [start,end); fn gets the Hook
 // and the current PC. Supported on interp and unicorn backends.
 func (e *Emulator) HookRange(start, end uint64, fn func(h *Hook, addr uint64)) (func(), error) {
 	if !emu.HasCodeHooks(e.be) {
 		return nil, fmt.Errorf("HookRange needs an engine with per-instruction hooks (current %q)", e.engine)
 	}
-	h, err := e.be.HookCode(start, end, func(b emu.Backend, a uint64, size uint32) {
+	h, err := e.be.HookCode(start, lastOf(start, end), func(b emu.Backend, a uint64, size uint32) {
 		fn(&Hook{e}, a)
 	})
 	if err != nil {
@@ -451,7 +460,7 @@ func (e *Emulator) Trace(start, end uint64) (func(), error) {
 	if !emu.HasCodeHooks(e.be) {
 		return nil, fmt.Errorf("Trace needs an engine with per-instruction hooks (current %q)", e.engine)
 	}
-	h, err := e.be.HookCode(start, end, func(b emu.Backend, addr uint64, size uint32) {
+	h, err := e.be.HookCode(start, lastOf(start, end), func(b emu.Backend, addr uint64, size uint32) {
 		if raw, ok := e.insnAt(addr); ok {
 			fmt.Printf("[trace] 0x%x  %-32s  %08x  %s\n", addr, e.NearestSym(addr), raw, arm64.Disasm(raw, addr))
 		} else {

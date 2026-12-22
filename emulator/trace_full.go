@@ -81,7 +81,7 @@ func (e *Emulator) TraceInsns(w io.Writer, start, end, base uint64) (func(), err
 		useGlobals: true,
 	}
 	fmt.Fprintf(t.w, "# gonidbg instruction trace  base=0x%x range=[0x%x,0x%x)\n", base, start, end)
-	h, err := e.be.HookCode(start, end, func(b emu.Backend, addr uint64, size uint32) {
+	h, err := e.be.HookCode(start, lastOf(start, end), func(b emu.Backend, addr uint64, size uint32) {
 		t.onInsn(addr)
 	})
 	if err != nil {
@@ -121,7 +121,7 @@ func (e *Emulator) TraceWith(w io.Writer, cfg TraceConfig) (func(), error) {
 		cfg:  cfg,
 	}
 	fmt.Fprintf(t.w, "# gonidbg instruction trace  base=0x%x range=[0x%x,0x%x)\n", base, start, end)
-	h, err := e.be.HookCode(start, end, func(b emu.Backend, addr uint64, size uint32) {
+	h, err := e.be.HookCode(start, lastOf(start, end), func(b emu.Backend, addr uint64, size uint32) {
 		t.onInsn(addr)
 	})
 	if err != nil {

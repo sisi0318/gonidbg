@@ -98,8 +98,13 @@ const (
 // size the instruction size. Mirrors the host app's CodeHook.hook(...).
 type CodeHookFunc func(b Backend, addr uint64, size uint32)
 
-// InterruptHookFunc fires on SVC/exception. swi is the syscall/exception id.
-// The syscall handler registers one of these to service guest syscalls.
+// IntrSVC is the exception number every engine reports for an SVC instruction,
+// with PC already past it. Any other number is a trap (BRK, HLT, ...), with PC
+// on the instruction.
+const IntrSVC = 2
+
+// InterruptHookFunc fires on SVC/exception; see IntrSVC for intno. The syscall
+// handler registers one of these to service guest syscalls.
 type InterruptHookFunc func(b Backend, intno uint32)
 
 // Backend is the CPU + memory engine. A Unicorn2 cgo wrapper implements it.

@@ -93,6 +93,14 @@ func hostDlopen(e *Emulator, b emu.Backend) {
 		return
 	}
 
+	const rtldNoLoad = 4
+	if flags, _ := b.RegRead(emu.RegX1); flags&rtldNoLoad != 0 {
+		// The caller only asks whether the library is loaded.
+		e.dlErr = fmt.Sprintf("dlopen failed: library %q is not loaded (RTLD_NOLOAD)", rawName)
+		_ = b.RegWrite(emu.RegX0, 0)
+		return
+	}
+
 	// 1) Try VFS guest path (covers FileResolver, AddFile, and /system/lib64/*).
 	guestPath := rawName
 	if !strings.HasPrefix(guestPath, "/") {
@@ -123,7 +131,7 @@ func hostDlopen(e *Emulator, b emu.Backend) {
 			if !sysLib {
 				_ = e.RunInit(m)
 			} else {
-				m.inited = true
+				m.init.done = true
 			}
 			e.dlErr = ""
 			_ = b.RegWrite(emu.RegX0, m.Base)

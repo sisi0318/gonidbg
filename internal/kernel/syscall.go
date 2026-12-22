@@ -134,6 +134,8 @@ const (
 	EPIPE   = 32
 	ERANGE  = 34
 	ENOSYS  = 38
+
+	ENOTEMPTY = 39
 )
 
 // maxRWLen is Linux's MAX_RW_COUNT.
@@ -572,7 +574,7 @@ var errnoNames = map[int64]string{
 	ENOMEM: "ENOMEM", EACCES: "EACCES", EFAULT: "EFAULT", EEXIST: "EEXIST",
 	ENOTDIR: "ENOTDIR", EISDIR: "EISDIR", EINVAL: "EINVAL", ESPIPE: "ESPIPE",
 	EFBIG: "EFBIG",
-	EPIPE: "EPIPE", ERANGE: "ERANGE", ENOSYS: "ENOSYS",
+	EPIPE: "EPIPE", ERANGE: "ERANGE", ENOSYS: "ENOSYS", ENOTEMPTY: "ENOTEMPTY",
 }
 
 func (c *Context) formatStraceArgs(num uint64, a [6]uint64) string {
@@ -1047,6 +1049,10 @@ const (
 	// is O_DIRECT here; treating that as O_DIRECTORY too made every
 	// open(file, O_DIRECT) fail with ENOTDIR.)
 	oDIRECTORY = 0x4000
+
+	// What fcntl(F_SETFL) can change: O_APPEND, O_NONBLOCK, O_ASYNC, O_DIRECT,
+	// O_NOATIME.
+	oSETFL = oAPPEND | 0x800 | 0x2000 | 0x10000 | 0x40000
 )
 
 // orphanPrefix starts the overlay key of a file that was unlinked (or replaced
@@ -1097,6 +1103,14 @@ func sysOpenat(c *Context, a [6]uint64) int64 {
 		return int64(c.allocFd(&openFile{path: p, flags: flags, kind: fkZero}))
 	case "/dev/urandom", "/dev/random":
 		return int64(c.allocFd(&openFile{path: p, flags: flags, kind: fkRandom}))
+	case "/dev/ashmem":
+		// Every open is a new anonymous region: a nameless overlay file, which is
+		// zero-filled wherever it was not written and goes away with its last
+		// descriptor. ioctl accepts the size and name requests as it does any.
+		c.nextOrphan++
+		key := orphanPrefix + strconv.Itoa(c.nextOrphan)
+		c.wstore()[key] = nil
+		return int64(c.allocFd(&openFile{path: key, unlinkedFrom: p, flags: flags, writable: true}))
 	}
 
 	if c.isDir(p) {
@@ -1125,6 +1139,14 @@ func sysOpenat(c *Context, a [6]uint64) int64 {
 		}
 		if flags&(oCREAT|oEXCL) == oCREAT|oEXCL && (inOverlay || inVFS) {
 			return -EEXIST
+		}
+		if flags&oCREAT == 0 && !inOverlay && !inVFS {
+			// Opening for writing does not create. It used to, and the file then
+			// existed for every later stat and access as well.
+			if c.Verbose {
+				fmt.Printf("[openat:w] %q -> ENOENT\n", p)
+			}
+			return -ENOENT
 		}
 		switch {
 		case !inOverlay && flags&oTRUNC == 0:
@@ -1395,9 +1417,9 @@ func sysFcntl(c *Context, a [6]uint64) int64 {
 			return int64(f.flags)
 		}
 		return oRDWR
-	case 4: // F_SETFL
+	case 4: // F_SETFL: only the status flags; the access mode is fixed at open
 		if f != nil {
-			f.flags = uint32(arg)
+			f.flags = f.flags&^oSETFL | uint32(arg)&oSETFL
 		}
 		return 0
 	default:
@@ -1490,6 +1512,21 @@ func (c *Context) renameDir(oldP, newP string) {
 
 func sysUnlinkat(c *Context, a [6]uint64) int64 {
 	p := c.resolveAt(a[0], a[1])
+	const atRemovedir = 0x200
+	dir := c.isDir(p)
+	switch rmdir := a[2]&atRemovedir != 0; {
+	case dir && !rmdir:
+		return -EISDIR // (bionic's remove() then retries as rmdir)
+	case dir && len(c.dirEntries(p)) > 2: // besides "." and ".."
+		return -ENOTEMPTY
+	case dir && !c.dirs[p]:
+		return -EACCES // part of the system image
+	case !dir && rmdir:
+		if _, _, _, ok := c.pathExists(p); ok {
+			return -ENOTDIR
+		}
+		return -ENOENT
+	}
 	if data, ok := c.wstore()[p]; ok {
 		delete(c.wfiles, p)
 		c.orphan(p, data) // descriptors open on it keep working
@@ -1503,7 +1540,7 @@ func sysUnlinkat(c *Context, a [6]uint64) int64 {
 		delete(c.dirs, p)
 		return 0
 	}
-	if c.VFS != nil && c.VFS.Exists(p) {
+	if c.VFS != nil && !c.deleted[p] && c.VFS.Exists(p) {
 		if c.deleted == nil {
 			c.deleted = map[string]bool{}
 		}
@@ -1564,6 +1601,11 @@ func sysRenameat(c *Context, a [6]uint64) int64 {
 
 func sysMkdirat(c *Context, a [6]uint64) int64 {
 	p := c.resolveAt(a[0], a[1])
+	if _, _, _, ok := c.pathExists(p); ok {
+		return -EEXIST
+	}
+	// (A missing parent is not an error: the VFS does not model most of the
+	// directories a real device has.)
 	if c.dirs == nil {
 		c.dirs = map[string]bool{}
 	}
@@ -1603,7 +1645,7 @@ func sysLseek(c *Context, a [6]uint64) int64 {
 
 func (c *Context) pathExists(p string) (size int64, isDir bool, mode uint32, ok bool) {
 	switch p {
-	case "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random":
+	case "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/ashmem":
 		return 0, false, 0x21b6, true // S_IFCHR|0666
 	}
 	if c.isDir(p) {

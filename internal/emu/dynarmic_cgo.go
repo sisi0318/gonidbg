@@ -63,7 +63,8 @@ func goDynIntrHook(cbid C.uint64_t, swi C.uint32_t) {
 		return
 	}
 	defer guardHook(e.be, "interrupt")
-	e.intr(e.be, uint32(swi))
+	_ = swi // the SVC's immediate; Linux ignores it
+	e.intr(e.be, IntrSVC)
 }
 
 //export goDynMemHook

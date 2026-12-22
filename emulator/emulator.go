@@ -136,7 +136,15 @@ type Module struct {
 	path   string
 	sysLib bool
 	deps   []*Module
-	inited bool
+	init   initState
+}
+
+// initState records what of a module's initialization has run, and how it went.
+type initState struct {
+	done    bool  // DT_INIT + init_array were run (or are running)
+	err     error // why they failed
+	jniDone bool  // JNI_OnLoad was called
+	jniErr  error
 }
 
 // Sym looks up an exported symbol within this specific module (ignoring global
@@ -558,7 +566,7 @@ func (e *Emulator) boot() error {
 		}
 		// Core bionic libraries require kernel/linker preinit structures we
 		// replace on the host side, so mark their init_array as already handled.
-		m.inited = true
+		m.init.done = true
 	}
 	// Ensure every host-implemented symbol points to its canonical stub in e.syms
 	// so e.Sym("dlopen"), dlsym(RTLD_DEFAULT, "dlopen"), and e.ReplaceSymbol("dlopen", ...)
@@ -608,6 +616,9 @@ func (e *Emulator) installHostFn(name string, fn hostFn) {
 // order) and, if THIS module exports JNI_OnLoad, invokes JNI_OnLoad(JavaVM*, 0).
 // If e.main is not yet set, the first user library loaded via LoadLibrary
 // becomes MainModule().
+//
+// Like System.loadLibrary, loading a library again does not run anything a
+// second time; it returns the module, or the error its initialization ended in.
 func (e *Emulator) LoadLibrary(path string) (*Module, error) {
 	m, err := e.LoadModule(path, filepath.Base(path))
 	if err != nil {
@@ -620,13 +631,17 @@ func (e *Emulator) LoadLibrary(path string) (*Module, error) {
 	if err := e.RunInit(m); err != nil {
 		return nil, err
 	}
-	if jni, ok := m.Sym("JNI_OnLoad"); ok {
+	if jni, ok := m.Sym("JNI_OnLoad"); ok && !m.init.jniDone {
+		e.linkTouched()
+		m.init.jniDone = true
 		if _, err := e.CallFunc(jni, e.JavaVM(), 0); err != nil {
-			return nil, fmt.Errorf("JNI_OnLoad (%s): %w", m.Name, err)
+			m.init.jniErr = fmt.Errorf("JNI_OnLoad (%s): %w", m.Name, err)
+		} else if exited, code := e.GuestExited(); exited {
+			m.init.jniErr = fmt.Errorf("guest exit_group(%d) during JNI_OnLoad (%s)", code, m.Name)
 		}
-		if exited, code := e.GuestExited(); exited {
-			return nil, fmt.Errorf("guest exit_group(%d) during JNI_OnLoad (%s)", code, m.Name)
-		}
+	}
+	if m.init.jniErr != nil {
+		return nil, m.init.jniErr
 	}
 	return m, nil
 }
@@ -662,6 +677,10 @@ func (e *Emulator) loadModuleInternal(path, name string, sysLib bool) (*Module, 
 }
 
 func (e *Emulator) linkImage(img *loader.Image, path, name string, sysLib bool) (*Module, error) {
+	if img.Machine != elf.EM_AARCH64 {
+		// Its relocation types would be read as AArch64 ones that share the number.
+		return nil, fmt.Errorf("load %s: built for %v; only AArch64 (arm64-v8a) libraries can be loaded", name, img.Machine)
+	}
 	e.loading[name] = true
 	if img.Soname != "" {
 		e.loading[img.Soname] = true
@@ -862,20 +881,6 @@ func (e *Emulator) insnAt(addr uint64) (uint32, bool) {
 	return binary.LittleEndian.Uint32(raw), true
 }
 
-func isSVCInsn(insn uint32) bool { return insn&0xffe0001f == 0xd4000001 }
-func isTrapInsn(insn uint32) bool {
-	op := insn & 0xffe0001f
-	return op == 0xd4200000 || op == 0xd4400000
-}
-
-func (e *Emulator) isGuestSyscall(pc uint64) bool {
-	if cur, ok := e.insnAt(pc); ok && isTrapInsn(cur) {
-		return false
-	}
-	prev, ok := e.insnAt(pc - 4)
-	return ok && isSVCInsn(prev)
-}
-
 // defaultMaxSyscalls is the per-call syscall budget when Config.MaxSyscalls is 0.
 const defaultMaxSyscalls = 200000
 
@@ -903,6 +908,14 @@ func (e *Emulator) logf(format string, args ...any) {
 // unresolved import) or a real Linux syscall.
 func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 	pc, _ := b.RegRead(emu.RegPC)
+	if intno != emu.IntrSVC {
+		insn, _ := e.insnAt(pc)
+		e.stopNote = fmt.Sprintf("non-syscall exception %d (insn %#08x)", intno, insn)
+		e.logf("[cpu] non-syscall exception at pc=0x%x (insn=%#08x intno=%d) %s — stopping",
+			pc, insn, intno, e.NearestSym(pc))
+		_ = b.Stop()
+		return
+	}
 	svc := pc - 4
 	if svc == e.getEnvStub { // JavaVM->GetEnv / AttachCurrentThread*
 		envpp, _ := b.RegRead(emu.RegX1)
@@ -928,14 +941,6 @@ func (e *Emulator) onInterrupt(b emu.Backend, intno uint32) {
 			fmt.Printf("[stub] %s() -> 0\n", name)
 		}
 		_ = b.RegWrite(emu.RegX0, 0)
-		return
-	}
-	if !e.isGuestSyscall(pc) {
-		insn, _ := e.insnAt(pc)
-		e.stopNote = fmt.Sprintf("non-syscall exception %d (insn %#08x)", intno, insn)
-		e.logf("[cpu] non-syscall exception at pc=0x%x (insn=%#08x intno=%d) %s — stopping",
-			pc, insn, intno, e.NearestSym(pc))
-		_ = b.Stop()
 		return
 	}
 	num, _ := b.RegRead(emu.RegX8)
@@ -1238,13 +1243,21 @@ func (e *Emulator) NearestSym(addr uint64) string {
 
 // RunInit runs a module's DT_NEEDED dependencies' initializers first, then its
 // own DT_INIT and init_array (in order), matching the Android dynamic linker.
-// Idempotent: each module's initializers run at most once.
+// Idempotent: each module's initializers run at most once, and if they failed,
+// every further call returns that error.
 func (e *Emulator) RunInit(m *Module) error {
-	if m == nil || m.inited {
+	if m == nil {
 		return nil
 	}
-	e.linkTouched()
-	m.inited = true
+	if !m.init.done {
+		e.linkTouched()
+		m.init.done = true
+		m.init.err = e.runInit(m)
+	}
+	return m.init.err
+}
+
+func (e *Emulator) runInit(m *Module) error {
 	for _, dep := range m.deps {
 		if err := e.RunInit(dep); err != nil {
 			return err
@@ -1374,18 +1387,19 @@ func protPermStr(p int) string {
 	return string(out[:])
 }
 
-// Close releases the backend and any suspended thread contexts.
+// Close releases the backend and any suspended thread contexts. Methods called
+// afterwards fail with an error or do nothing.
 func (e *Emulator) Close() error {
-	if e.be == nil {
+	if e.closed() {
 		return nil
 	}
 	releaseFibers(e.fibers)
 	e.fibers = nil
 	be := e.be
-	e.be = nil
+	e.be, e.kctx.B = closedBackend{}, closedBackend{}
 	return be.Close()
 }
 
 var errClosed = fmt.Errorf("emulator: closed")
 
-func (e *Emulator) closed() bool { return e.be == nil }
+func (e *Emulator) closed() bool { return e.be == emu.Backend(closedBackend{}) }
