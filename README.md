@@ -97,7 +97,7 @@ flowchart TD
 | 虚拟地址范围 | 大小 / 增长方向 | 权限 | 用途说明 |
 |---|---|---|---|
 | `0x12000000` 起 | 向上按模块递增（间隔 1 MiB） | 按 `PT_LOAD` (`r-x`/`r--`/`rw-`) | `libc.so`、`libm.so`、`libdl.so`、`DT_NEEDED` 依赖库与目标 `.so` |
-| `0x20000000` 起 | `brk` 向上扩展 | `rw-` | Linux `SYS_brk` 线性堆区（`[heap]`） |
+| `0x30000000` 起 | `brk` 向上扩展 | `rw-` | Linux `SYS_brk` 线性堆区（`[heap]`） |
 | `0x40000000` 起 | `mmap` 向上分配 | 按调用指定 | Guest `mmap`、宿主 `Malloc`/`WriteScratch`、JNI 跳板表与线程协程栈 |
 | `0x60000000` – `0x60100000` | 1 MiB | `rwx` | `SVC #0; RET` 跳板区（未解析外部符号、JNI 槽位、宿主覆盖函数） |
 | `0xC0000000` – `0xC0800000` | 8 MiB（惰性零页） | `rw-` | 主线程栈（初始 `SP = 0xC07FFE00`，16 字节对齐，`[stack]`） |
@@ -124,7 +124,7 @@ flowchart TD
 ### 3. Linux 内核系统调用、VFS 与协作式多线程（`internal/kernel` & `vfs` & `scheduler.go`）
 - **65+ AArch64 Linux Syscalls**：匿名与**文件映射 `mmap`**、`munmap`、`mprotect`、`mremap`、`brk`、`openat`（支持目录 `dirfd` 相对路径）、`read`/`write`/`pread64`/`pwrite64`/`readv`/`writev`、`lseek`、`ftruncate`、`dup`/`dup3`/`fcntl`、`pipe2`、`eventfd2`、`epoll_*`、`ppoll`、`fstat`/`newfstatat`/`statx`/`statfs`/`fstatfs`、`faccessat`、`readlinkat`（含 `/proc/self/fd/<N>` 反查）、`getdents64`（真实虚拟目录枚举）、`unlinkat`/`renameat2`、`uname`、`sysinfo`、`prctl`、`prlimit64`、`clock_gettime`/`gettimeofday`、`getrandom`、`ptrace`（反调试安全返回 `-EPERM`）等。
 - **高仿真 Android VFS**：实时动态生成 `/proc/self/maps`（反映所有已加载模块段、堆、栈、TLS 与匿名映射）、`/proc/self/{cmdline,comm,stat,status,auxv}`、`/proc/<pid>/*`、`/proc/{cpuinfo,meminfo,stat,version}`、`/system/build.prop`、`/dev/{null,zero,urandom,random,__properties__}`；支持 `e.AddFile` 内存文件注入与 `Config.FileResolver`（对标 `IOResolver`）。
-- **协作式 `pthread` 协程调度器**：`pthread_create` 创建拥有独立 1 MiB 栈、独立 16 KiB Bionic TLS（`TPIDR_EL0` + `pthread_internal_t`）、独立 `tid`（`SYS_gettid`）与独立 `CPUContext` 的协程；通过 `RunThreads()` 在 `futex`（含 `FUTEX_WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`WAKE_OP` 与 `*uaddr != val -> -EAGAIN` 防丢唤醒校验）、`nanosleep`、`sched_yield` 与系统调用时间片处自动抢占切换。
+- **协作式 `pthread` 协程调度器**：`pthread_create` 创建拥有独立 1 MiB 栈、独立 16 KiB Bionic TLS（`TPIDR_EL0` + `pthread_internal_t`）、独立 `tid`（`SYS_gettid`）与独立 `CPUContext` 的协程；通过 `RunThreads()` 在 `futex`（含 `FUTEX_WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`WAKE_OP` 与 `*uaddr != val -> -EAGAIN` 防丢唤醒校验）、`nanosleep`、`sched_yield`、系统调用与指令数时间片（`interp` / `dynarmic`）处自动抢占切换。主线程阻塞在 `pthread_join`、互斥锁、条件变量、信号量或 `sleep` 上时，其他线程会就地运行，无需手动调用 `RunThreads()`；睡眠与超时按虚拟时间排序，宿主不会真的等待；真正的死锁会以错误返回，而不是挂起。
 
 ### 4. 完整 ~232 槽位 JNI / DVM 与 DEX/APK 解析（`dvm` & `jni_dispatch.go`）
 - **全类型方法与字段分派**：覆盖全部 10 种返回类型（`Object`/`Boolean`/`Byte`/`Char`/`Short`/`Int`/`Long`/`Float`/`Double`/`Void`）的实例、静态及 `CallNonvirtual*` 方法（`Direct` / `V` / `A` 三种变参形态，其中 `float`/`double` 严格遵循 AAPCS64 通过 `S0`/`D0` 浮点寄存器传参返回），以及全部实例/静态字段读写（Guest 写入值自动驻留并随 `Snapshot`/`Restore` 回滚）。
@@ -221,7 +221,15 @@ if err == nil {
 	signBytes := e.NativeObject(h).Value.([]byte)
 	fmt.Printf("signature = %x\n", signBytes)
 }
+
+// native 方法抛出的 Java 异常会作为错误返回
+var jx *emulator.JavaException
+if errors.As(err, &jx) {
+	fmt.Println("native threw", jx.Class, jx.Message)
+}
 ```
+
+`float` / `double` 参数用 `ArgFloat` / `ArgDouble` 传入，这两种返回值以原始位模式给出（`math.Float32frombits` / `math.Float64frombits`）。调用期间产生的局部引用在返回时释放，返回值句柄归调用方所有：长期复用同一个实例又不做 `Restore` 时，用 `e.VM().Release(dvm.Ref(h))` 归还。
 
 ### 2. Java 侧建模（JNI 回调与 DEX / APK 元数据加载）
 
@@ -235,10 +243,10 @@ type AppJni struct {
 func (AppJni) CallStaticObjectMethodV(vm *dvm.VM, cls *dvm.Class, sig string, va *dvm.VaList) *dvm.Object {
 	switch sig {
 	case "com/example/App->getDeviceId()Ljava/lang/String;":
-		return vm.NewObject(vm.ResolveClass("java/lang/String"), "device-001")
+		return &dvm.Object{Class: vm.ResolveClass("java/lang/String"), Value: "device-001"}
 	case "com/example/App->encrypt([B)[B":
 		in := va.GetByteArrayArg(0)
-		return vm.NewObject(vm.ResolveClass("[B"), append([]byte("enc:"), in...))
+		return &dvm.Object{Class: vm.ResolveClass("[B"), Value: append([]byte("enc:"), in...)}
 	}
 	return nil
 }
@@ -283,7 +291,9 @@ err = pool.Do(ctx, func(e *emulator.Emulator) error {
 })
 ```
 
-`ctx` 同时约束排队和执行：截止时间到了，正在运行的 guest 调用会被停止并返回 `ctx.Err()`，该 worker 在下次租用前照常回滚。不使用池时可以调用 `e.CallFuncContext(ctx, addr, args...)`，或者设置 `Config.CallTimeout` 给每次顶层调用一个统一上限（超时返回 `emulator.ErrCallTimeout`）。`Config.MaxSyscalls` 是单次调用的系统调用预算（默认 200000，负数表示不限）。
+`ctx` 同时约束排队和执行：截止时间到了，正在运行的 guest 调用会被停止并返回 `ctx.Err()`，该 worker 在下次租用前照常回滚。不使用池时可以调用 `e.CallFuncContext(ctx, addr, args...)`，或者设置 `Config.CallTimeout` 给每次顶层调用一个统一上限（超时返回 `emulator.ErrCallTimeout`）。`Config.MaxSyscalls` 是单次调用的系统调用预算（默认 200000，负数表示不限）。`RunThreads` 同样受 `CallTimeout` 和租约 `ctx` 约束，也可以用 `e.RunThreadsContext(ctx)` 单独指定。
+
+`Restore` 回滚 guest 内存、寄存器、未结束的线程、内核与 JNI 状态、已加载模块，以及通过 `Replace`、`AddFile`、`SetProperty`、`SetFoundClassFilter` 做的设置。内联 Hook、指令追踪和 `Logcat` / `Strace` / `JNITrace` 输出只负责观察，单实例 `Restore` 会保留它们；`Pool` 则在每次租用前把它们也恢复成 `initFn` 结束时的样子。
 
 ### 4. 函数替换、内联 Hook、VFS 文件与系统属性
 
@@ -384,7 +394,7 @@ BenchmarkLoadStore-24              189991320         3.21 ns/op      0 B/op     
 | `emulator.traceCode` | `e.Trace(lo, hi)` 或 `e.TraceWith(w, emulator.TraceConfig{Disasm: true})` |
 | `emulator.attach()` 断点调试器 | `dbg, _ := e.NewDebugger(); dbg.BreakSymbol("...");` 或 CLI `-debug` |
 | 上下文保存恢复 + 实例池服务 | `e.Snapshot()` + `e.Restore(snap)`，或直接使用 `emulator.NewPool(size, cfg, initFn)` |
-| 调用超时与取消 | `Config.CallTimeout`、`e.CallFuncContext(ctx, addr, ...)`、`pool.Do(ctx, fn)` |
+| 调用超时与取消 | `Config.CallTimeout`、`e.CallFuncContext(ctx, addr, ...)`、`e.RunThreadsContext(ctx)`、`pool.Do(ctx, fn)` |
 
 ---
 

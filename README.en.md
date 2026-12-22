@@ -95,7 +95,7 @@ flowchart TD
 | Guest VA Range | Span / Growth | Permissions | Purpose |
 |---|---|---|---|
 | `0x12000000`+ | Upward (1 MiB guard gap) | Per `PT_LOAD` (`r-x`/`r--`/`rw-`) | `libc.so`, `libm.so`, `libdl.so`, auto-loaded `DT_NEEDED` libs, target `.so` |
-| `0x20000000`+ | `brk` upward | `rw-` | Linux `SYS_brk` heap (`[heap]`) |
+| `0x30000000`+ | `brk` upward | `rw-` | Linux `SYS_brk` heap (`[heap]`) |
 | `0x40000000`+ | `mmap` upward | Per allocation | Guest `mmap`, host `Malloc`/`WriteScratch`, JNI tables, fiber stacks & TLS |
 | `0x60000000` – `0x60100000` | 1 MiB | `rwx` | `SVC #0; RET` trampolines (unresolved imports, JNI slots, host overrides) |
 | `0xC0000000` – `0xC0800000` | 8 MiB (lazy zero pages) | `rw-` | Main thread stack (initial `SP = 0xC07FFE00`, 16-byte aligned, `[stack]`) |
@@ -121,7 +121,7 @@ flowchart TD
 ### 3. Linux Syscalls, Android VFS & Cooperative Threads (`internal/kernel` & `vfs` & `scheduler.go`)
 - **65+ AArch64 Syscalls**: Anonymous & **file-backed `mmap`**, `munmap`, `mprotect`, `mremap`, `brk`, `openat` (including relative directory `dirfd`), `read`/`write`/`pread64`/`pwrite64`/`readv`/`writev`, `lseek`, `ftruncate`, `dup`/`dup3`/`fcntl`, `pipe2`, `eventfd2`, `epoll_*`, `ppoll`, `fstat`/`newfstatat`/`statx`/`statfs`/`fstatfs`, `readlinkat` (including `/proc/self/fd/<N>`), `getdents64`, `unlinkat`/`renameat2`, `uname`, `sysinfo`, `prctl`, `prlimit64`, `clock_gettime`, `getrandom`, `ptrace` (`-EPERM`), and more.
 - **Dynamic Android VFS**: Live `/proc/self/maps` generator, `/proc/self/{cmdline,comm,stat,status,auxv}`, `/proc/<pid>/*`, `/proc/{cpuinfo,meminfo,stat,version}`, `/system/build.prop`, `/dev/{null,zero,urandom,random,__properties__}`, `e.AddFile` in-memory file injection, and `Config.FileResolver` (`IOResolver`).
-- **Cooperative `pthread` Scheduler**: `pthread_create` spawns fibers with isolated 1 MiB stacks, isolated 16 KiB Bionic TLS blocks (`TPIDR_EL0` + `pthread_internal_t`), distinct `tid`s (`SYS_gettid`), and full `CPUContext` save/restore across `futex` (`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`WAKE_OP` with `*uaddr != val -> -EAGAIN` validation), `nanosleep`, `sched_yield`, and preemption slices.
+- **Cooperative `pthread` Scheduler**: `pthread_create` spawns fibers with isolated 1 MiB stacks, isolated 16 KiB Bionic TLS blocks (`TPIDR_EL0` + `pthread_internal_t`), distinct `tid`s (`SYS_gettid`), and full `CPUContext` save/restore across `futex` (`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`WAKE_OP` with `*uaddr != val -> -EAGAIN` validation), `nanosleep`, `sched_yield`, and preemption slices (by syscall count, and by instruction count on `interp` / `dynarmic`). When the main thread blocks in `pthread_join`, on a mutex, condition variable or semaphore, or in a sleep, the other threads run right there — no explicit `RunThreads()` needed. Sleeps and timeouts are ordered on a virtual clock, so the host never waits for them, and a real deadlock comes back as an error instead of a hang.
 
 ### 4. Full ~232-Slot JNI / DVM & Multi-DEX APK Loader (`dvm` & `jni_dispatch.go`)
 - **Complete Method & Field Dispatch**: All 10 return types (`Object`, `Boolean`, `Byte`, `Char`, `Short`, `Int`, `Long`, `Float`, `Double`, `Void`) across instance, nonvirtual, and static calls (`Direct`, `V`, `A`), returning `float`/`double` in `S0`/`D0` per AAPCS64, plus stateful instance & static field storage rewound on `Restore`.
@@ -216,7 +216,15 @@ if err == nil {
 	sigBytes := e.NativeObject(h).Value.([]byte)
 	fmt.Printf("signature = %x\n", sigBytes)
 }
+
+// A Java exception thrown by the native method is returned as the error
+var jx *emulator.JavaException
+if errors.As(err, &jx) {
+	fmt.Println("native threw", jx.Class, jx.Message)
+}
 ```
+
+Pass `float` / `double` arguments with `ArgFloat` / `ArgDouble`; results of those types come back as raw bits (`math.Float32frombits` / `math.Float64frombits`). Local references created during the call end with it, and the result handle is yours: on an emulator you keep reusing without `Restore`, give it back with `e.VM().Release(dvm.Ref(h))`.
 
 ### 2. Modeling Java (JNI Handlers & DEX / APK Metadata)
 
@@ -230,10 +238,10 @@ type AppJni struct {
 func (AppJni) CallStaticObjectMethodV(vm *dvm.VM, cls *dvm.Class, sig string, va *dvm.VaList) *dvm.Object {
 	switch sig {
 	case "com/example/App->getDeviceId()Ljava/lang/String;":
-		return vm.NewObject(vm.ResolveClass("java/lang/String"), "device-001")
+		return &dvm.Object{Class: vm.ResolveClass("java/lang/String"), Value: "device-001"}
 	case "com/example/App->encrypt([B)[B":
 		in := va.GetByteArrayArg(0)
-		return vm.NewObject(vm.ResolveClass("[B"), append([]byte("enc:"), in...))
+		return &dvm.Object{Class: vm.ResolveClass("[B"), Value: append([]byte("enc:"), in...)}
 	}
 	return nil
 }
@@ -277,7 +285,9 @@ err = pool.Do(ctx, func(e *emulator.Emulator) error {
 })
 ```
 
-`ctx` bounds the work as well as the wait: when it ends, the guest call in progress is stopped and returns `ctx.Err()`, and the worker is rewound before its next lease as usual. Outside a pool, use `e.CallFuncContext(ctx, addr, args...)`, or set `Config.CallTimeout` to give every top-level call the same limit (it fails with `emulator.ErrCallTimeout`). `Config.MaxSyscalls` is the per-call syscall budget (default 200000; negative for no limit).
+`ctx` bounds the work as well as the wait: when it ends, the guest call in progress is stopped and returns `ctx.Err()`, and the worker is rewound before its next lease as usual. Outside a pool, use `e.CallFuncContext(ctx, addr, args...)`, or set `Config.CallTimeout` to give every top-level call the same limit (it fails with `emulator.ErrCallTimeout`). `Config.MaxSyscalls` is the per-call syscall budget (default 200000; negative for no limit). `RunThreads` obeys `CallTimeout` and the lease's `ctx` too; `e.RunThreadsContext(ctx)` takes one directly.
+
+`Restore` rewinds guest memory, registers, unfinished threads, kernel and JNI state, loaded modules, and whatever was set up through `Replace`, `AddFile`, `SetProperty` and `SetFoundClassFilter`. Inline hooks, traces and the `Logcat` / `Strace` / `JNITrace` sinks only observe the guest, so `Restore` on a single instance keeps them; a `Pool` also puts those back to what `initFn` left, before every lease.
 
 ### 4. Function Replacement, Inline Hooks, VFS & Properties
 
@@ -378,7 +388,7 @@ BenchmarkLoadStore-24              189991320         3.21 ns/op      0 B/op     
 | `emulator.traceCode` | `e.Trace(lo, hi)` or `e.TraceWith(w, emulator.TraceConfig{Disasm: true})` |
 | `emulator.attach()` console debugger | `dbg, _ := e.NewDebugger(); dbg.BreakSymbol("...")` or CLI `-debug` |
 | Context save/restore & worker pool | `e.Snapshot()` + `e.Restore(snap)`, or `emulator.NewPool(size, cfg, initFn)` |
-| Call timeout & cancellation | `Config.CallTimeout`, `e.CallFuncContext(ctx, addr, ...)`, `pool.Do(ctx, fn)` |
+| Call timeout & cancellation | `Config.CallTimeout`, `e.CallFuncContext(ctx, addr, ...)`, `e.RunThreadsContext(ctx)`, `pool.Do(ctx, fn)` |
 
 ---
 
