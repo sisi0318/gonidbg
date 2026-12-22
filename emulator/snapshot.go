@@ -41,9 +41,11 @@ type Snapshot struct {
 	natives      map[string]uint64
 	props        map[string]string
 	dlStrCache   map[string]uint64
-	files        vfs.Files       // AddFile
-	classFilter  map[string]bool // SetFoundClassFilter; replaced as a whole, never modified
-	fibers       []*fiber        // guest threads that had not been joined yet
+	locals       localRefs         // JNI local references of the main thread
+	globalRefs   map[dvm.Ref]uint8 // JNI global references
+	files        vfs.Files         // AddFile
+	classFilter  map[string]bool   // SetFoundClassFilter; replaced as a whole, never modified
+	fibers       []*fiber          // guest threads that had not been joined yet
 	nextFiberID  int
 	schedNow     time.Duration
 	link         linkSnapshot
@@ -274,6 +276,8 @@ func (e *Emulator) Snapshot() (*Snapshot, error) {
 		natives:      natives,
 		props:        props,
 		dlStrCache:   dlStrCache,
+		locals:       e.mainJNI.refs.clone(),
+		globalRefs:   maps.Clone(e.globalRefs),
 		files:        e.fs.Files(),
 		classFilter:  e.classFilter,
 		fibers:       copyFibers(e.fibers),
@@ -402,7 +406,8 @@ func (e *Emulator) Restore(snap *Snapshot) error {
 	e.nextFiberID = snap.nextFiberID
 	e.slice, e.hostWaiters, e.schedNow = sliceState{}, nil, snap.schedNow
 	e.scCount, e.schedOps, e.stuckWaits = 0, 0, 0
-	e.pendingExc = false
+	e.mainJNI = jniThread{refs: snap.locals.clone()}
+	e.globalRefs = maps.Clone(snap.globalRefs)
 	e.arrayPins = map[uint64]dvm.Ref{}
 	e.jniScratch = map[uint64]bool{}
 	return nil

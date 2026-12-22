@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"unicode/utf16"
 
@@ -222,7 +223,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 		if e.classAllowed(name) {
 			ret = uint64(e.classRef(name))
 		} else {
-			e.pendingExc = true
+			e.throwNew(e.vm.ResolveClass("java/lang/ClassNotFoundException"), name)
 		}
 		detail = fmt.Sprintf("%q", name)
 
@@ -240,11 +241,11 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 		}
 	case idx == jniToReflectedMethod:
 		if mr := e.methods[dvm.Ref(int32(e.jarg(b, 2)))]; mr != nil {
-			ret = uint64(e.vm.NewObject(e.vm.ResolveClass("java/lang/reflect/Method"), mr.m))
+			ret = e.local(e.vm.NewObject(e.vm.ResolveClass("java/lang/reflect/Method"), mr.m))
 		}
 	case idx == jniToReflectedField:
 		if fr := e.fields[dvm.Ref(int32(e.jarg(b, 2)))]; fr != nil {
-			ret = uint64(e.vm.NewObject(e.vm.ResolveClass("java/lang/reflect/Field"), fr.f))
+			ret = e.local(e.vm.NewObject(e.vm.ResolveClass("java/lang/reflect/Field"), fr.f))
 		}
 
 	case idx == jniGetObjectClass:
@@ -313,18 +314,19 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			detail = sig
 		}
 
-	case idx == jniPushLocalFrame, idx == jniEnsureLocalCapacity:
+	case idx == jniEnsureLocalCapacity:
 		ret = 0
+	case idx == jniPushLocalFrame:
+		e.jni().refs.push(true)
 	case idx == jniPopLocalFrame:
 		ret = e.jarg(b, 1)
+		e.popLocalFrame(dvm.Ref(int32(ret)))
 	case idx == jniAllocObject:
 		if cls := e.derefClass(e.jarg(b, 1)); cls != nil {
-			ret = uint64(e.vm.NewObject(cls, nil))
+			ret = e.local(e.vm.NewObject(cls, nil))
 		}
 	case idx == jniGetObjectRefType:
-		if e.jarg(b, 1) != 0 {
-			ret = 1 // JNILocalRefType
-		}
+		ret = e.refType(dvm.Ref(int32(e.jarg(b, 1))))
 
 	case idx == jniGetFieldID, idx == jniGetStaticFieldID:
 		cls := e.derefClass(e.jarg(b, 1))
@@ -439,11 +441,13 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			}
 			s = string(utf16.Decode(u))
 		}
-		ret = uint64(dvm.NewString(e.vm, s))
+		ret = e.local(dvm.NewString(e.vm, s))
 
 	case idx == jniNewStringUTF:
-		s, _ := e.ReadCStr(e.jarg(b, 1))
-		ret = uint64(dvm.NewString(e.vm, s))
+		if p := e.jarg(b, 1); p != 0 { // NewStringUTF(NULL) is NULL
+			s, _ := e.ReadCStr(p)
+			ret = e.local(dvm.NewString(e.vm, s))
+		}
 
 	case idx == jniGetStringLength:
 		ret = uint64(len(utf16.Encode([]rune(e.gstr(e.jarg(b, 1))))))
@@ -495,11 +499,12 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 	case idx == jniNewObjectArray:
 		n := jsize(e.jarg(b, 1))
 		initRef := dvm.Ref(int32(e.jarg(b, 3)))
+		e.keepRef(initRef)
 		arr := make([]dvm.Ref, n)
 		for i := range arr {
 			arr[i] = initRef
 		}
-		ret = uint64(e.vm.NewObject(e.vm.ResolveClass("[Ljava/lang/Object;"), arr))
+		ret = e.local(e.vm.NewObject(e.vm.ResolveClass("[Ljava/lang/Object;"), arr))
 	case idx == jniGetObjectArrayElement:
 		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
 			i := int(int32(e.jarg(b, 2)))
@@ -510,7 +515,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 				}
 			case []*dvm.Object:
 				if i >= 0 && i < len(a) && a[i] != nil {
-					ret = uint64(e.vm.Box(a[i]))
+					ret = e.local(e.vm.Box(a[i]))
 				}
 			}
 		}
@@ -522,6 +527,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 			case []dvm.Ref:
 				if i >= 0 && i < len(a) {
 					a[i] = valRef
+					e.keepRef(valRef)
 				}
 			case []*dvm.Object:
 				if i >= 0 && i < len(a) {
@@ -532,7 +538,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 
 	// All 8 primitive array types: Boolean(0), Byte(1), Char(2), Short(3), Int(4), Long(5), Float(6), Double(7)
 	case idx >= 175 && idx <= 182: // New<Primitive>Array
-		ret = uint64(e.newPrimArray(idx-175, jsize(e.jarg(b, 1))))
+		ret = e.local(e.newPrimArray(idx-175, jsize(e.jarg(b, 1))))
 	case idx >= 183 && idx <= 190: // Get<Primitive>ArrayElements
 		ret = e.pinPrimArray(e.jarg(b, 1), e.jarg(b, 2), true)
 	case idx >= 191 && idx <= 198: // Release<Primitive>ArrayElements
@@ -546,24 +552,45 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 	case idx == 223: // ReleasePrimitiveArrayCritical
 		e.unpinPrimArray(e.jarg(b, 1), e.jarg(b, 2), e.jarg(b, 3))
 
-	case idx == jniNewGlobalRef, idx == jniNewLocalRef, idx == 226:
-		ret = e.jarg(b, 1)
+	case idx == jniNewLocalRef:
+		ret = e.local(e.vm.Box(e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1))))))
+	case idx == jniNewGlobalRef:
+		ret = e.newGlobal(dvm.Ref(int32(e.jarg(b, 1))), refGlobal)
+	case idx == 226: // NewWeakGlobalRef
+		ret = e.newGlobal(dvm.Ref(int32(e.jarg(b, 1))), refWeakGlobal)
+	case idx == jniDeleteLocalRef:
+		e.deleteLocal(dvm.Ref(int32(e.jarg(b, 1))))
 	// 227 = DeleteWeakGlobalRef. It was listed with the string-release calls
 	// above, which read their buffer pointer from X2 — a register this call
 	// does not set — and would have freed a live string buffer if the stale
 	// value there happened to be one.
-	case idx == jniDeleteGlobalRef, idx == jniDeleteLocalRef, idx == 227:
-		ret = 0
+	case idx == jniDeleteGlobalRef, idx == 227:
+		e.deleteGlobal(dvm.Ref(int32(e.jarg(b, 1))))
 
-	case idx == jniThrow, idx == jniThrowNew:
-		e.pendingExc = true
-		detail = "(pending exception set)"
-	case idx == jniExceptionCheck, idx == jniExceptionOccurred:
-		if e.pendingExc {
+	case idx == jniThrow:
+		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
+			e.jni().exc = o
+			detail = newJavaException(o).Error()
+		}
+	case idx == jniThrowNew:
+		cls := e.derefClass(e.jarg(b, 1))
+		if cls == nil {
+			cls = e.vm.ResolveClass("java/lang/Throwable")
+		}
+		msg, _ := e.ReadCStr(e.jarg(b, 2))
+		e.throwNew(cls, msg)
+		detail = newJavaException(e.jni().exc).Error()
+	case idx == jniExceptionCheck:
+		if e.jni().exc != nil {
 			ret = 1
 		}
+	case idx == jniExceptionOccurred:
+		ret = e.local(e.vm.Box(e.jni().exc))
 	case idx == jniExceptionClear, idx == jniExceptionDescribe:
-		e.pendingExc = false
+		if e.jni().exc != nil {
+			detail = newJavaException(e.jni().exc).Error()
+		}
+		e.jni().exc = nil
 	case idx == jniFatalError:
 		msg, _ := e.ReadCStr(e.jarg(b, 1))
 		detail = fmt.Sprintf("FATAL: %q", msg)
@@ -580,9 +607,9 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 				args = e.callArgs(b, modeOf(idx, 28), 3, mr.m.Sig)
 			}
 			if o := e.vm.Jni().NewObjectV(e.vm, cls, sig, dvm.NewVaList(e.vm, args)); o != nil {
-				ret = uint64(e.vm.Box(o))
+				ret = e.local(e.vm.Box(o))
 			} else {
-				ret = uint64(e.vm.NewObject(cls, nil))
+				ret = e.local(e.vm.NewObject(cls, nil))
 			}
 			detail = sig
 		}
@@ -604,7 +631,7 @@ func (e *Emulator) handleJNI(idx int, b emu.Backend) {
 	// NIO Direct ByteBuffers
 	case idx == jniNewDirectByteBuffer:
 		addr, capVal := e.jarg(b, 1), int64(e.jarg(b, 2))
-		ret = uint64(dvm.NewDirectByteBuffer(e.vm, addr, capVal))
+		ret = e.local(dvm.NewDirectByteBuffer(e.vm, addr, capVal))
 		detail = fmt.Sprintf("addr=0x%x cap=%d", addr, capVal)
 	case idx == jniGetDirectBufferAddr:
 		if o := e.vm.Deref(dvm.Ref(int32(e.jarg(b, 1)))); o != nil {
@@ -712,7 +739,7 @@ func (e *Emulator) dispatchInstanceCall(obj *dvm.Object, sig string, va *dvm.VaL
 	switch kind {
 	case ckObject:
 		if o := j.CallObjectMethodV(e.vm, obj, sig, va); o != nil {
-			return uint64(e.vm.Box(o)), false
+			return e.local(e.vm.Box(o)), false
 		}
 	case ckBoolean:
 		if j.CallBooleanMethodV(e.vm, obj, sig, va) {
@@ -743,7 +770,7 @@ func (e *Emulator) dispatchStaticCall(cls *dvm.Class, sig string, va *dvm.VaList
 	switch kind {
 	case ckObject:
 		if o := j.CallStaticObjectMethodV(e.vm, cls, sig, va); o != nil {
-			return uint64(e.vm.Box(o)), false
+			return e.local(e.vm.Box(o)), false
 		}
 	case ckBoolean:
 		if j.CallStaticBooleanMethodV(e.vm, cls, sig, va) {
@@ -1297,16 +1324,68 @@ func narrowField(v uint64, kind int) uint64 {
 	return v
 }
 
+// fieldBits converts a stored field value to what the guest gets in a register.
+// A uint64 is one the guest wrote (raw bits, or a handle); anything else was set
+// by the host through dvm.Object.SetField.
+func (e *Emulator) fieldBits(v any, sig string, kind int) uint64 {
+	if raw, ok := v.(uint64); ok {
+		return raw
+	}
+	if kind == fkObject {
+		switch o := v.(type) {
+		case nil:
+			return 0
+		case dvm.Ref:
+			return uint64(o)
+		case *dvm.Object:
+			return e.local(e.vm.Box(o))
+		}
+		// sig is "Class->name:type".
+		typ := sig[strings.LastIndexByte(sig, ':')+1:]
+		if n := len(typ); n > 2 && typ[0] == 'L' && typ[n-1] == ';' {
+			typ = typ[1 : n-1]
+		}
+		return e.local(e.vm.NewObject(e.vm.ResolveClass(typ), v))
+	}
+	rv := reflect.ValueOf(v)
+	var i int64
+	var f float64
+	switch {
+	case rv.Kind() == reflect.Bool:
+		if rv.Bool() {
+			i = 1
+		}
+		f = float64(i)
+	case rv.CanInt():
+		i = rv.Int()
+		f = float64(i)
+	case rv.CanUint():
+		i = int64(rv.Uint())
+		f = float64(rv.Uint())
+	case rv.CanFloat():
+		f = rv.Float()
+		i = int64(f)
+	default:
+		return 0
+	}
+	switch kind {
+	case fkFloat:
+		return uint64(math.Float32bits(float32(f)))
+	case fkDouble:
+		return math.Float64bits(f)
+	}
+	return uint64(i)
+}
+
 func (e *Emulator) getField(obj *dvm.Object, sig string, kind int) uint64 {
 	if v, ok := obj.Field(sig); ok {
-		raw, _ := v.(uint64)
-		return narrowField(raw, kind)
+		return narrowField(e.fieldBits(v, sig, kind), kind)
 	}
 	j := e.vm.Jni()
 	switch kind {
 	case fkObject:
 		if o := j.GetObjectField(e.vm, obj, sig); o != nil {
-			return uint64(e.vm.Box(o))
+			return e.local(e.vm.Box(o))
 		}
 	case fkBoolean:
 		if j.GetBooleanField(e.vm, obj, sig) {
@@ -1329,6 +1408,7 @@ func (e *Emulator) setField(obj *dvm.Object, sig string, kind int, raw uint64) {
 	j := e.vm.Jni()
 	switch kind {
 	case fkObject:
+		e.keepRef(dvm.Ref(int32(raw)))
 		j.SetObjectField(e.vm, obj, sig, e.vm.Deref(dvm.Ref(int32(raw))))
 	case fkBoolean:
 		j.SetBooleanField(e.vm, obj, sig, raw&0xff != 0)
@@ -1351,7 +1431,7 @@ func (e *Emulator) getStaticField(cls *dvm.Class, sig string, kind int) uint64 {
 	switch kind {
 	case fkObject:
 		if o := j.GetStaticObjectField(e.vm, cls, sig); o != nil {
-			return uint64(e.vm.Box(o))
+			return e.local(e.vm.Box(o))
 		}
 	case fkBoolean:
 		if j.GetStaticBooleanField(e.vm, cls, sig) {
@@ -1374,6 +1454,7 @@ func (e *Emulator) setStaticField(cls *dvm.Class, sig string, kind int, raw uint
 	j := e.vm.Jni()
 	switch kind {
 	case fkObject:
+		e.keepRef(dvm.Ref(int32(raw)))
 		j.SetStaticObjectField(e.vm, cls, sig, e.vm.Deref(dvm.Ref(int32(raw))))
 	case fkBoolean:
 		j.SetStaticBooleanField(e.vm, cls, sig, raw&0xff != 0)

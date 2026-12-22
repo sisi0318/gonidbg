@@ -2,8 +2,10 @@ package emulator
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/sisi0318/gonidbg/dvm"
 )
@@ -22,6 +24,8 @@ const (
 	argString // boxed to a fresh jstring
 	argBytes  // boxed to a fresh jbyteArray
 	argObject // boxed to a fresh jobject
+	argFloat  // passed in a floating-point register
+	argDouble
 )
 
 // JavaArg is one argument to a native method invoked from Go via CallNative*.
@@ -38,6 +42,12 @@ func ArgInt(v int32) JavaArg { return JavaArg{kind: argInt, u: uint64(uint32(v))
 
 // ArgLong passes a jlong.
 func ArgLong(v int64) JavaArg { return JavaArg{kind: argLong, u: uint64(v)} }
+
+// ArgFloat passes a jfloat.
+func ArgFloat(v float32) JavaArg { return JavaArg{kind: argFloat, u: uint64(math.Float32bits(v))} }
+
+// ArgDouble passes a jdouble.
+func ArgDouble(v float64) JavaArg { return JavaArg{kind: argDouble, u: math.Float64bits(v)} }
 
 // ArgBool passes a jboolean (0/1).
 func ArgBool(v bool) JavaArg {
@@ -62,14 +72,11 @@ func ArgRef(r dvm.Ref) JavaArg { return JavaArg{kind: argRef, u: uint64(r)} }
 func (e *Emulator) boxArg(a JavaArg) uint64 {
 	switch a.kind {
 	case argString:
-		return uint64(dvm.NewString(e.vm, a.s))
+		return e.local(dvm.NewString(e.vm, a.s))
 	case argBytes:
-		return uint64(dvm.NewByteArray(e.vm, a.b))
+		return e.local(dvm.NewByteArray(e.vm, a.b))
 	case argObject:
-		if a.obj == nil {
-			return 0
-		}
-		return uint64(e.vm.Box(a.obj))
+		return e.local(e.vm.Box(a.obj))
 	default:
 		return a.u
 	}
@@ -121,27 +128,80 @@ func (e *Emulator) RegisteredNatives() []NativeMethod {
 	return out
 }
 
-// jniMangle encodes a JNI identifier component per the JNI specification
-// ('/' -> '_', '_' -> '_1', ';' -> '_2', '[' -> '_3').
+// jniMangle encodes a JNI identifier component per the JNI specification:
+// '/' -> "_", '_' -> "_1", ';' -> "_2", '[' -> "_3", and every other character
+// that is not an ASCII letter or digit -> "_0" plus four hex digits of its
+// UTF-16 code. The '$' of an inner class name is the usual one: "_00024".
 func jniMangle(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 8)
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '/':
+	for _, c := range utf16.Encode([]rune(s)) {
+		switch {
+		case c == '/':
 			b.WriteByte('_')
-		case '_':
+		case c == '_':
 			b.WriteString("_1")
-		case ';':
+		case c == ';':
 			b.WriteString("_2")
-		case '[':
+		case c == '[':
 			b.WriteString("_3")
+		case c >= '0' && c <= '9', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z':
+			b.WriteByte(byte(c))
 		default:
-			b.WriteByte(s[i])
+			fmt.Fprintf(&b, "_0%04x", c)
 		}
 	}
 	return b.String()
 }
+
+// JavaException is the error CallNativeStatic and CallNativeInstance return when
+// the native method left a Java exception pending.
+type JavaException struct {
+	Class   string      // e.g. "java/lang/IllegalStateException"
+	Message string      // "" if it has none, or was not created by ThrowNew
+	Object  *dvm.Object // the Throwable
+}
+
+func newJavaException(o *dvm.Object) *JavaException {
+	x := &JavaException{Class: "java/lang/Throwable", Object: o}
+	if o.Class != nil {
+		x.Class = o.Class.Name
+	}
+	switch v := o.Value.(type) {
+	case dvm.Exception:
+		x.Message = v.Message
+	case string:
+		x.Message = v
+	}
+	return x
+}
+
+func (x *JavaException) Error() string {
+	s := "java exception " + x.Class
+	if x.Message != "" {
+		s += ": " + x.Message
+	}
+	return s
+}
+
+func (e *Emulator) throwNew(cls *dvm.Class, msg string) {
+	e.jni().exc = &dvm.Object{Class: cls, Value: dvm.Exception{Message: msg}}
+}
+
+// PendingException returns the Java exception the guest left pending, or nil.
+// CallNative* reports it as its error; after calling JNI code some other way
+// (CallOffset with JNIEnv, say) check for it here and clear it with
+// ClearException, as the VM would on return to Java. It is pending for later
+// calls until then.
+func (e *Emulator) PendingException() *JavaException {
+	if e.jni().exc == nil {
+		return nil
+	}
+	return newJavaException(e.jni().exc)
+}
+
+// ClearException discards the pending Java exception, if any.
+func (e *Emulator) ClearException() { e.jni().exc = nil }
 
 // resolveNativeAddr looks up a JNI native method first in RegisterNatives, then
 // via standard exported JNI symbol mangling (overloaded long form, then short form).
@@ -167,11 +227,20 @@ func (e *Emulator) resolveNativeAddr(className, name, sig string) (uint64, bool)
 
 // CallNativeStatic invokes a static JNI native method (registered via
 // RegisterNatives or exported as Java_...) with Java-typed args.
+//
+// The result is what the method returned, by the type in sig: an integer or
+// boolean as is, a float or double as its raw bits (math.Float32frombits /
+// Float64frombits), an object as a handle for NativeObject. That handle is the
+// caller's and stays valid until VM().Release or Restore; the other local
+// references of the call end with it, as they do on a device.
+//
+// If the method throws, the error is (or wraps) a *JavaException.
 func (e *Emulator) CallNativeStatic(className, name, sig string, args ...JavaArg) (uint64, error) {
 	return e.callNative(className, name, sig, uint64(e.classRef(className)), args)
 }
 
-// CallNativeInstance invokes an instance JNI native method on receiver thiz.
+// CallNativeInstance invokes an instance JNI native method on receiver thiz. See
+// CallNativeStatic for the result.
 func (e *Emulator) CallNativeInstance(thiz dvm.Ref, className, name, sig string, args ...JavaArg) (uint64, error) {
 	return e.callNative(className, name, sig, uint64(thiz), args)
 }
@@ -193,20 +262,57 @@ func (e *Emulator) callNative(className, name, sig string, receiver uint64, args
 	if !ok {
 		return 0, fmt.Errorf("native method %q not found (neither RegisterNatives nor exported Java_* symbol)", key)
 	}
-	regs := make([]uint64, 0, len(args)+2)
-	regs = append(regs, e.JNIEnv(), receiver)
+	// The method starts without a pending exception and gets a local frame. (If
+	// this call comes from a Java upcall, the outer method's are put back.)
+	th := e.jni()
+	outerExc, frame := th.exc, th.refs.push(false)
+	th.exc = nil
+	var result dvm.Ref
+	defer func() {
+		th.exc = outerExc
+		e.endFrames(frame, result)
+		if e.callDepth == 0 {
+			th.refs.drop(result) // the caller's now, not the guest's to delete
+		}
+	}()
+
+	retType := byte('V')
+	if i := strings.IndexByte(sig, ')'); i >= 0 && i+1 < len(sig) {
+		retType = sig[i+1]
+	}
+	call := guestArgs{
+		x:     append(make([]uint64, 0, 8), e.JNIEnv(), receiver),
+		fpRet: retType == 'F' || retType == 'D',
+	}
 	for _, a := range args {
-		regs = append(regs, e.boxArg(a))
+		v := e.boxArg(a)
+		switch fp := a.kind == argFloat || a.kind == argDouble; {
+		case fp && len(call.d) < 8:
+			call.d = append(call.d, v)
+		case !fp && len(call.x) < 8:
+			call.x = append(call.x, v)
+		default:
+			call.stack = append(call.stack, v)
+		}
 	}
 	if e.cfg.Verbose {
 		fmt.Printf("[call] %s (fn=0x%x, %d args)\n", key, fn, len(args))
 	}
-	ret, err := e.CallFunc(fn, regs...)
+	ret, err := e.callFunc(e.leaseCtx, fn, call)
 	if err != nil {
 		return 0, fmt.Errorf("call %s: %w", key, err)
 	}
 	if exited, code := e.GuestExited(); exited {
 		return 0, fmt.Errorf("guest exit_group(%d) during %s", code, key)
+	}
+	if th.exc != nil {
+		return 0, fmt.Errorf("call %s: %w", key, newJavaException(th.exc))
+	}
+	switch retType {
+	case 'F':
+		ret = uint64(uint32(ret))
+	case 'L', '[':
+		result = dvm.Ref(int32(ret))
 	}
 	return ret, nil
 }

@@ -27,6 +27,9 @@ type DirectBuffer struct {
 	Capacity int64
 }
 
+// Exception is the Value of a Throwable the guest created with ThrowNew.
+type Exception struct{ Message string }
+
 // Object is any boxed Java value.
 type Object struct {
 	Class  *Class
@@ -34,7 +37,10 @@ type Object struct {
 	fields map[string]any
 }
 
-// SetField stores a field value on this object.
+// SetField stores a field value on this object under the key the JNI layer uses,
+// "pkg/Class->name:type". The guest reads it as the field's declared type: give
+// a Go bool, integer or float for a primitive, a string, slice, *Object or any
+// other value for an object.
 func (o *Object) SetField(sig string, v any) {
 	if o.fields == nil {
 		o.fields = map[string]any{}
@@ -42,7 +48,8 @@ func (o *Object) SetField(sig string, v any) {
 	o.fields[sig] = v
 }
 
-// Field returns a previously stored field value.
+// Field returns a previously stored field value. One the guest wrote is a uint64
+// holding the raw bits of the primitive, or the handle (Ref) of the object.
 func (o *Object) Field(sig string) (v any, ok bool) {
 	if o.fields == nil {
 		return nil, false
@@ -295,6 +302,24 @@ func (vm *VM) Deref(r Ref) *Object {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 	return vm.objs[r]
+}
+
+// Release ends handle r. The object lives on as long as another handle, an array
+// or a field refers to it. Use it for handles the host owns — the result of a
+// CallNative*, or one from NewObject — on an emulator that serves many calls
+// without being restored to a snapshot.
+func (vm *VM) Release(r Ref) {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	delete(vm.objs, r)
+}
+
+// Handles returns how many handles are live. A number that keeps growing from
+// call to call means references are not being released.
+func (vm *VM) Handles() int {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	return len(vm.objs)
 }
 
 // MethodID interns a method by name + signature ("(II)I").

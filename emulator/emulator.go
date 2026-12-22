@@ -246,7 +246,8 @@ type Emulator struct {
 	classFilter  map[string]bool    // FindClass allow-set (nil = allow all)
 	arrayPins    map[uint64]dvm.Ref // Get*ArrayElements ptr -> array ref (copy-back)
 	jniScratch   map[uint64]bool    // GetString*Chars ptrs eligible for Free on Release*
-	pendingExc   bool               // a pending JNI exception (Throw/ThrowNew)
+	mainJNI      jniThread          // pending exception and local references of the main thread
+	globalRefs   map[dvm.Ref]uint8  // global references -> refGlobal / refWeakGlobal
 
 	hostByName map[string]hostFn // libc/libdl funcs we implement in Go
 	hostStubs  map[string]uint64 // canonical stub address per hostByName
@@ -976,7 +977,7 @@ var ErrCallTimeout = errors.New("guest call timed out")
 // context the worker was acquired with. Use CallFuncContext to pass a context
 // directly.
 func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
-	return e.callFunc(e.leaseCtx, addr, args)
+	return e.callFunc(e.leaseCtx, addr, intArgs(args))
 }
 
 // CallFuncContext is CallFunc with a context: when ctx is cancelled or its
@@ -985,7 +986,7 @@ func (e *Emulator) CallFunc(addr uint64, args ...uint64) (uint64, error) {
 // execution happened to be; Restore a snapshot (or discard the emulator) before
 // relying on it again.
 func (e *Emulator) CallFuncContext(ctx context.Context, addr uint64, args ...uint64) (uint64, error) {
-	return e.callFunc(ctx, addr, args)
+	return e.callFunc(ctx, addr, intArgs(args))
 }
 
 // interrupted reports why the watchdog stopped the call in progress, or nil.
@@ -1058,7 +1059,20 @@ func (e *Emulator) armWatchdog(ctx context.Context) (disarm func() error, err er
 	}, nil
 }
 
-func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (ret uint64, err error) {
+// guestArgs are the arguments of a guest call by where AAPCS64 puts them.
+type guestArgs struct {
+	x     []uint64 // X0..X7
+	d     []uint64 // D0..D7, as raw bits
+	stack []uint64 // whatever did not fit, in order, one 8-byte slot each
+	fpRet bool     // the result is in D0 instead of X0
+}
+
+func intArgs(args []uint64) guestArgs {
+	n := min(len(args), 8)
+	return guestArgs{x: args[:n], stack: args[n:]}
+}
+
+func (e *Emulator) callFunc(ctx context.Context, addr uint64, args guestArgs) (ret uint64, err error) {
 	if e.closed() {
 		return 0, errClosed
 	}
@@ -1117,18 +1131,14 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 	}
 	e.callDepth++
 	defer func() { e.callDepth-- }()
-	var origSP uint64
-	spilled := len(args) > 8
-	if spilled {
-		var err error
-		origSP, err = e.be.RegRead(emu.RegSP)
+	if len(args.stack) > 0 {
+		origSP, err := e.be.RegRead(emu.RegSP)
 		if err != nil {
 			return 0, err
 		}
-		spill := args[8:]
-		space := (uint64(len(spill))*8 + 15) &^ 15 // 16-byte aligned per AAPCS64
+		space := (uint64(len(args.stack))*8 + 15) &^ 15 // 16-byte aligned per AAPCS64
 		sp := origSP - space
-		for i, v := range spill {
+		for i, v := range args.stack {
 			if err := putU64(e.be, sp+uint64(i)*8, v); err != nil {
 				return 0, err
 			}
@@ -1139,13 +1149,14 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 		defer func() { _ = e.be.RegWrite(emu.RegSP, origSP) }()
 	}
 
-	regArgs := args
-	if len(regArgs) > 8 {
-		regArgs = regArgs[:8]
+	for i, v := range args.d {
+		if err := e.be.RegWrite(emu.RegD0+emu.Reg(i), v); err != nil {
+			return 0, err
+		}
 	}
 	e.scCount, e.schedOps, e.stuckWaits = 0, 0, 0
 	e.stopNote = ""
-	x0, pc, err := e.runGuest(addr, regArgs)
+	x0, pc, err := e.runGuest(addr, args.x)
 	if err != nil {
 		return 0, fmt.Errorf("emu_start @0x%x: %w", addr, err)
 	}
@@ -1157,6 +1168,9 @@ func (e *Emulator) callFunc(ctx context.Context, addr uint64, args []uint64) (re
 			return 0, fmt.Errorf("call @0x%x: stopped at 0x%x (%s): %s", addr, pc, e.NearestSym(pc), e.stopNote)
 		}
 		return 0, fmt.Errorf("call @0x%x: stopped at 0x%x, not the return sentinel", addr, pc)
+	}
+	if args.fpRet {
+		return e.be.RegRead(emu.RegD0)
 	}
 	return x0, nil
 }

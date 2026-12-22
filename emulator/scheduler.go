@@ -111,6 +111,7 @@ type fiber struct {
 	joining  *fiber        // fsJoining
 	slices   int           // slices used in the current RunThreads call
 	ret      uint64        // result for pthread_join, once state == fsDone
+	jni      jniThread     // its pending exception and local references
 }
 
 // savedCPU is a CPU context shared by a suspended fiber and the snapshots that
@@ -147,6 +148,7 @@ func copyFibers(in []*fiber) []*fiber {
 	for i, f := range in {
 		c := *f
 		c.ctx.retain()
+		c.jni.refs = f.jni.refs.clone()
 		out[i], copies[f] = &c, &c
 	}
 	for _, f := range out {
@@ -396,6 +398,10 @@ func (e *Emulator) finishFiber(f *fiber) {
 	f.state = fsDone
 	f.ctx.release()
 	f.ctx = nil
+	for r := range f.jni.refs.live {
+		e.vm.Release(r)
+	}
+	f.jni = jniThread{}
 	if f.stack != 0 {
 		e.Free(f.stack)
 		f.stack = 0
