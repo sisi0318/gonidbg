@@ -60,6 +60,7 @@ type CPU struct {
 	batchEnd uint64
 
 	stopReq   atomic.Bool
+	running   int // Runs in progress; above 1 when a hook started another
 	codeHooks []*codeHook
 	intrHooks []*intrHook
 	// fetchHooked says whether any code hook's range touches the page being
@@ -257,9 +258,17 @@ type stopSignal struct{}
 // Run executes from PC until PC == until (checked before each instruction),
 // count instructions have retired (count > 0), Stop is called, or an error
 // (memory fault, undefined instruction) occurs.
+//
+// A hook may call Run again. Stop ends the innermost Run only: a request the
+// nested one consumed does not carry over to the one it interrupted.
 func (c *CPU) Run(until, count uint64) (err error) {
 	c.stopReq.Store(false)
+	c.running++
 	defer func() {
+		c.running--
+		if c.running > 0 {
+			c.stopReq.Store(false)
+		}
 		if r := recover(); r != nil {
 			switch e := r.(type) {
 			case *Fault:

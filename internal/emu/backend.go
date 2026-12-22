@@ -230,6 +230,17 @@ type VecReader interface {
 	ReadVecRegs() ([32][2]uint64, error)
 }
 
+// SliceRunner is optionally implemented by backends that can bound a run by
+// instruction count at no cost to the code they execute (the thread scheduler
+// uses it to preempt a guest thread that makes no syscalls). Unicorn is not one:
+// it counts through a per-instruction hook, which would slow down every later
+// run as well.
+type SliceRunner interface {
+	// StartSlice is Start limited to about count instructions. expired reports
+	// that the limit is what ended the run; the guest can be resumed from its PC.
+	StartSlice(begin, until, count uint64) (expired bool, err error)
+}
+
 // FastCaller is optionally implemented by backends to collapse setting X0..X7
 // (up to len(args)), setting LR = until, running [addr, until), and reading
 // back (X0, PC) into a single backend operation.

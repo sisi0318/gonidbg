@@ -80,6 +80,10 @@ jobs:
           grep -q 'add(\[2 3\]) = 5' /tmp/out
           ./bin/gonidbg -engine dynarmic examples/native/native.so fib 20 | grep -q 6765
           ./bin/gonidbg -engine interp   examples/native/native.so fib 20 | grep -q 6765
+          # dlopen runs the library's initializers from inside a guest call. A
+          # dynarmic Jit cannot be re-entered; this used to abort the process,
+          # and no other job runs this engine.
+          ./bin/gonidbg -engine dynarmic examples/native/native.so dlopen str:libcpp.so 2 | grep -q '^dlopen('
 
       - uses: actions/upload-artifact@v7
         with:

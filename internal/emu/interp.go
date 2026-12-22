@@ -179,6 +179,13 @@ func (b *interpBackend) StartCount(begin, until, count uint64) error {
 	return nil
 }
 
+// StartSlice implements SliceRunner.
+func (b *interpBackend) StartSlice(begin, until, count uint64) (expired bool, err error) {
+	first := b.c.InsnCount()
+	err = b.StartCount(begin, until, count)
+	return err == nil && b.c.PC != until && b.c.InsnCount()-first >= count, err
+}
+
 func (b *interpBackend) Stop() error { b.c.Stop(); return nil }
 
 type interpContext struct{ x *arm64.Context }

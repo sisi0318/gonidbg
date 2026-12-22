@@ -58,6 +58,10 @@ int dyn_mem_read(dyn_engine *e, uint64_t addr, void *p, uint64_t n);
 
 int dyn_emu_start(dyn_engine *e, uint64_t begin, uint64_t until);
 int dyn_fast_call(dyn_engine *e, uint64_t begin, uint64_t until, const uint64_t *args, int nargs, uint64_t *x0Out, uint64_t *pcOut);
+// dyn_emu_start_slice is dyn_emu_start bounded to about count instructions (the
+// limit is checked between translated blocks). *expired is set to 1 when the
+// limit is what ended it.
+int dyn_emu_start_slice(dyn_engine *e, uint64_t begin, uint64_t until, uint64_t count, int *expired);
 int dyn_emu_stop(dyn_engine *e);
 
 void dyn_flush_cache(dyn_engine *e);

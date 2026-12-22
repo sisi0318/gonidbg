@@ -30,6 +30,13 @@ constexpr uint64_t PAGE = 0x1000;
 constexpr unsigned PT_BITS = 32;
 constexpr size_t   PT_PAGES = size_t(1) << (PT_BITS - 12); // 1,048,576 pages (4 GiB)
 
+// The most guest instructions one Jit::Run may execute. Translated code that
+// loops without leaving the code cache never looks at the halt flag, only at its
+// remaining cycles, so this bounds how late a stop from another thread can be.
+constexpr uint64_t RUN_CHUNK = 1ull << 24;
+// The most instructions one call may execute before it is reported as failed.
+constexpr uint64_t RUN_BUDGET = 1ull << 32;
+
 constexpr uint8_t PROT_READ   = 1;
 constexpr uint8_t PROT_WRITE  = 2;
 constexpr uint8_t PROT_EXEC   = 4;
@@ -288,11 +295,32 @@ struct Callbacks final : public A64::UserCallbacks {
 	std::uint64_t ticks_total = 0;
 };
 
+// JitRef names the Jit that is current. The watchdog's dyn_emu_stop reads it from
+// another thread while a nested run may be switching it, hence the atomic.
+class JitRef {
+public:
+	A64::Jit *get() const { return p.load(std::memory_order_acquire); }
+	void set(A64::Jit *j) { p.store(j, std::memory_order_release); }
+	A64::Jit *operator->() const { return get(); }
+	explicit operator bool() const { return get() != nullptr; }
+
+private:
+	std::atomic<A64::Jit *> p{nullptr};
+};
+
 struct Engine {
 	Mem mem;
 	Callbacks cb;
 	A64::UserConfig config;
-	A64::Jit *jit = nullptr;
+	// jit is the instance register access and the callbacks refer to. A Jit cannot
+	// be re-entered: Run() on one that is executing is an ASSERT, i.e. it aborts
+	// the host process. Guest code started from inside a callback (a hook calling
+	// back into the guest, dlopen running initializers) therefore runs on an
+	// instance of its own: jits[n] serves nesting level n, created on first use
+	// and kept until the engine is freed. They share memory, callbacks and TPIDR.
+	JitRef jit;
+	std::vector<A64::Jit *> jits;
+	size_t depth = 0; // runs in progress
 	ExclusiveMonitor *monitor = nullptr;
 
 	std::uint64_t tpidr_el0 = 0;
@@ -301,8 +329,9 @@ struct Engine {
 	std::uint64_t intr_cbid = 0;
 	std::uint64_t mem_cbid = 0;
 	std::uint64_t budget = 0;
-	bool stop_requested = false;
+	std::atomic<bool> stop_requested{false};
 	bool fault = false;
+	bool expired = false; // the last run ended because its budget was used up
 
 	bool validate_guest_range(uint64_t va, size_t size, bool is_write, int64_t val) {
 		uint64_t first = va >> 12;
@@ -407,7 +436,7 @@ void Callbacks::AddTicks(std::uint64_t ticks) {
 }
 
 std::uint64_t Callbacks::GetTicksRemaining() {
-	return e->budget;
+	return std::min(e->budget, RUN_CHUNK);
 }
 
 A64::Jit *make_jit(Engine *e) {
@@ -426,6 +455,24 @@ A64::Jit *make_jit(Engine *e) {
 	return new A64::Jit(e->config);
 }
 
+// copy_cpu copies the architectural register state from one Jit to another.
+// (TPIDR_EL0 lives in the Engine and is shared.)
+void copy_cpu(const A64::Jit *from, A64::Jit *to) {
+	to->SetRegisters(from->GetRegisters());
+	to->SetVectors(from->GetVectors());
+	to->SetSP(from->GetSP());
+	to->SetPC(from->GetPC());
+	to->SetPstate(from->GetPstate());
+	to->SetFpcr(from->GetFpcr());
+	to->SetFpsr(from->GetFpsr());
+}
+
+// clear_code drops the translated code of every Jit; they all cache the same
+// guest memory. For one that is executing this takes effect at its next exit.
+void clear_code(Engine *e) {
+	for (A64::Jit *j : e->jits) j->ClearCache();
+}
+
 } // namespace
 
 extern "C" {
@@ -433,18 +480,15 @@ extern "C" {
 dyn_engine *dyn_new(void) {
 	Engine *e = new (std::nothrow) Engine();
 	if (!e) return nullptr;
-	e->jit = make_jit(e);
-	if (!e->jit) {
-		delete e;
-		return nullptr;
-	}
+	e->jits.push_back(make_jit(e));
+	e->jit.set(e->jits[0]);
 	return reinterpret_cast<dyn_engine *>(e);
 }
 
 void dyn_free(dyn_engine *h) {
 	Engine *e = reinterpret_cast<Engine *>(h);
 	if (!e) return;
-	delete e->jit;
+	for (A64::Jit *j : e->jits) delete j;
 	delete e->monitor;
 	delete e;
 }
@@ -539,24 +583,74 @@ int dyn_mem_read(dyn_engine *h, uint64_t addr, void *p, uint64_t n) {
 	return DYN_OK;
 }
 
-int dyn_emu_start(dyn_engine *h, uint64_t begin, uint64_t until) {
-	Engine *e = reinterpret_cast<Engine *>(h);
+// run_jit runs [begin, until) on the current Jit for at most budget instructions.
+static int run_jit(Engine *e, uint64_t begin, uint64_t until, uint64_t budget) {
 	e->until = until;
 	e->stop_requested = false;
 	e->fault = false;
 	e->returned = false;
-	e->budget = (1ull << 32);
+	e->budget = budget;
 	e->jit->SetPC(begin);
 	e->jit->ClearHalt();
-	e->jit->Run();
+	e->depth++;
+	for (;;) {
+		HaltReason hr = e->jit->Run();
+		if (e->stop_requested || e->fault || e->returned || e->budget == 0) break;
+		// Two returns are not the end of the run: a chunk was used up (no halt
+		// reason), or a callback dropped translated code (dlopen, Replace) and the
+		// caches had to be cleared between blocks.
+		if (!!hr && !Has(hr, HaltReason::CacheInvalidation)) break;
+	}
+	e->depth--;
 	if (e->returned) {
 		e->jit->SetPC(e->until);
 	}
 	uint64_t pc = e->jit->GetPC();
+	e->expired = false;
 	if (e->stop_requested) return DYN_OK;
-	if (e->fault) return DYN_ERR_RUN;
-	if (e->budget == 0 && pc != until) return DYN_ERR_RUN;
-	return DYN_OK;
+	e->expired = !e->fault && e->budget == 0 && pc != until;
+	return e->fault || e->expired ? DYN_ERR_RUN : DYN_OK;
+}
+
+static int run_nestable(dyn_engine *h, uint64_t begin, uint64_t until, uint64_t budget) {
+	Engine *e = reinterpret_cast<Engine *>(h);
+	if (e->depth == 0) return run_jit(e, begin, until, budget);
+
+	// Called from a callback of a run in progress: switch to this level's own Jit
+	// (see Engine::jit), carry the registers across, and put the outer run's
+	// bookkeeping back afterwards.
+	A64::Jit *outer = e->jit.get();
+	if (e->jits.size() <= e->depth) {
+		e->jits.push_back(new A64::Jit(e->config));
+	}
+	A64::Jit *inner = e->jits[e->depth];
+	const std::uint64_t outer_until = e->until, outer_budget = e->budget;
+	const bool outer_fault = e->fault, outer_returned = e->returned;
+
+	copy_cpu(outer, inner);
+	e->jit.set(inner);
+	int rc = run_jit(e, begin, until, budget);
+	copy_cpu(inner, outer);
+	e->jit.set(outer);
+
+	e->until = outer_until;
+	e->budget = outer_budget;
+	e->fault = outer_fault;
+	e->returned = outer_returned;
+	e->stop_requested = false; // that request was for the nested run
+	return rc; // e->expired is about the nested run; the outer one sets it when it ends
+}
+
+int dyn_emu_start(dyn_engine *h, uint64_t begin, uint64_t until) {
+	return run_nestable(h, begin, until, RUN_BUDGET);
+}
+
+int dyn_emu_start_slice(dyn_engine *h, uint64_t begin, uint64_t until, uint64_t count, int *expired) {
+	Engine *e = reinterpret_cast<Engine *>(h);
+	int rc = run_nestable(h, begin, until, count);
+	// DYN_ERR_RUN covers both a fault and a used-up budget; tell them apart.
+	*expired = rc == DYN_ERR_RUN && e->expired;
+	return *expired ? DYN_OK : rc;
 }
 
 int dyn_fast_call(dyn_engine *h, uint64_t begin, uint64_t until, const uint64_t *args, int nargs, uint64_t *x0Out, uint64_t *pcOut) {
@@ -581,7 +675,7 @@ int dyn_emu_stop(dyn_engine *h) {
 
 void dyn_flush_cache(dyn_engine *h) {
 	Engine *e = reinterpret_cast<Engine *>(h);
-	if (e && e->jit) e->jit->ClearCache();
+	if (e) clear_code(e);
 }
 
 void dyn_set_intr_cb(dyn_engine *h, uint64_t cbid) { reinterpret_cast<Engine *>(h)->intr_cbid = cbid; }
@@ -694,9 +788,7 @@ int dyn_mem_restore(dyn_engine *h, const dyn_memsnap *s) {
 	}
 	e->mem.hi_state = snap->hi_state;
 
-	if (codeModified && e->jit) {
-		e->jit->ClearCache();
-	}
+	if (codeModified) clear_code(e);
 	return DYN_OK;
 }
 

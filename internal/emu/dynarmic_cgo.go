@@ -238,6 +238,14 @@ func (b *dynarmicBackend) StartCount(begin, until, count uint64) error {
 	return b.Start(begin, until)
 }
 
+// StartSlice implements SliceRunner. The limit is enforced between translated
+// blocks, so a slice may overrun it by a few instructions.
+func (b *dynarmicBackend) StartSlice(begin, until, count uint64) (expired bool, err error) {
+	var exp C.int
+	rc := C.dyn_emu_start_slice(b.e, C.uint64_t(begin), C.uint64_t(until), C.uint64_t(count), &exp)
+	return exp != 0, dynErr("emu_start", rc)
+}
+
 func (b *dynarmicBackend) Stop() error {
 	return dynErr("emu_stop", C.dyn_emu_stop(b.e))
 }
